@@ -1,6 +1,7 @@
 name: Build ZWRT Firmware
 
 # 手动触发：Actions -> Build ZWRT Firmware -> Run workflow
+# 也可向 build 分支推送一次 commit 自动触发
 on:
   workflow_dispatch:
     inputs:
@@ -16,6 +17,8 @@ on:
         description: 'Device slug（不带 DEVICE_ 前缀）'
         required: true
         default: 'zte_g7615tv2'
+  push:
+    branches: [ build ]
 
 env:
   REPO_URL: https://github.com/fxfall/ZWRT.git
