@@ -1,0 +1,12 @@
+--- a/feeds/packages/libs/libffi/Makefile
++++ b/feeds/packages/libs/libffi/Makefile
+@@ -75,9 +75,6 @@
+ 	$(CP) \
+ 		$(PKG_INSTALL_DIR)/usr/include/*.h \
+ 		$(1)/usr/include/
+-	$(CP) \
+-		$(PKG_BUILD_DIR)/$(GNU_TARGET_NAME)*/fficonfig.h \
+-		$(1)/usr/include/
+ endef
+ 
+ define Package/libffi/install
