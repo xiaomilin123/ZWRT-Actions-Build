@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: 'Target board (ZTE SoCs)'
+        description: 'Target board'
         required: true
         default: 'zte'
       subtarget:
@@ -13,7 +13,7 @@ on:
         required: true
         default: 'zx279133'
       device:
-        description: 'Device slug (不带 DEVICE_ 前缀)'
+        description: 'Device slug（不带 DEVICE_ 前缀）'
         required: true
         default: 'zte_g7615tv2'
 
@@ -27,7 +27,7 @@ env:
 
 jobs:
   build:
-    # 4 vCPU / 7GB RAM / ~50GB 可用空间（清理后）
+    # 4 vCPU / 7GB RAM，释放磁盘后约 50GB 可用
     runs-on: ubuntu-22.04
     timeout-minutes: 350
     permissions:
@@ -57,13 +57,12 @@ jobs:
             autoconf automake libtool pkg-config patch wget curl \
             swig intltool gperf xmlto xsltproc libglib2.0-dev
           sudo timedatectl set-timezone "$TZ"
-          echo "CPU: $(nproc) / RAM: $(free -g | awk '/Mem:/{print $2}')GB / 磁盘: $(df -h / | awk 'NR==2{print $4}')"
+          echo "CPU=$(nproc) RAM=$(free -g | awk '/Mem:/{print $2}')GB DISK=$(df -h / | awk 'NR==2{print $4}')"
 
       - name: 克隆 ZWRT 源码
         run: |
           git clone --depth 1 -b "$REPO_BRANCH" "$REPO_URL" zwrt
-          cd zwrt
-          echo "源码版本: $(git log -1 --format='%h %s' | cut -c1-70)"
+          cd zwrt && echo "源码版本: $(git log -1 --format='%h %s' | cut -c1-70)"
 
       - name: 更新并安装 feeds
         run: |
@@ -74,16 +73,15 @@ jobs:
       - name: 生成 .config
         run: |
           cd zwrt
-          cat > .config <<EOF
-          CONFIG_TARGET_${TARGET}=y
-          CONFIG_TARGET_${TARGET}_${SUBTARGET}=y
-          CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y
-          EOF
-          # 去掉 heredoc 缩进
-          sed -i 's/^          //' .config
+          {
+            echo "CONFIG_TARGET_${TARGET}=y"
+            echo "CONFIG_TARGET_${TARGET}_${SUBTARGET}=y"
+            echo "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y"
+          } > .config
+          cat .config
           make defconfig
           echo "==== 选中的机型 ===="
-          grep -E '^CONFIG_TARGET_(PROFILE|BOARD|SUBTARGET)=|^CONFIG_TARGET.*DEVICE_.*=y$' .config | grep -v PER_DEVICE | grep -v DEVICE_PACKAGES
+          grep -E '^CONFIG_TARGET_(PROFILE|BOARD|SUBTARGET)=' .config
           if ! grep -q "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y" .config; then
             echo "!! 机型 ${DEVICE} 不存在或解析失败"; exit 1
           fi
@@ -92,7 +90,6 @@ jobs:
         run: |
           cd zwrt
           make download -j8
-          # 清掉下载失败的 0 字节/无效占位文件
           find dl -size -1024c -exec ls -l {} \;
           find dl -size -1024c -exec rm -f {} \;
 
@@ -101,9 +98,9 @@ jobs:
           cd zwrt
           echo "$(nproc) 线程编译"
           make -j$(nproc) || make -j1 || make -j1 V=s
-          echo "FILE_DATE=$(date +"%Y.%m.%d-%H%M")" >> $GITHUB_ENV
+          echo "FILE_DATE=$(date +'%Y.%m.%d-%H%M')" >> $GITHUB_ENV
 
-      - name: 查看磁盘使用情况
+      - name: 磁盘使用情况
         if: (!cancelled())
         run: df -hT /
 
@@ -111,19 +108,19 @@ jobs:
         id: organize
         if: (!cancelled())
         run: |
-          cd zwrt/bin/targets/${TARGET}/${SUBTARGET}
+          cd "zwrt/bin/targets/${TARGET}/${SUBTARGET}"
           rm -rf packages
           ls -lh
           for f in *"${DEVICE}"*; do
             [ -f "$f" ] || continue
             suffix="${f#*${DEVICE}}"
             mv "$f" "${FILE_DATE}-ZWRT-${DEVICE}${suffix}"
-            echo "  -> ${FILE_DATE}-ZWRT-${DEVICE}${suffix}"
           done
+          ls -lh
           echo "FIRMWARE=$PWD" >> $GITHUB_ENV
           echo "status=success" >> $GITHUB_OUTPUT
 
-      - name: 上传 Actions Artifacts
+      - name: 上传 Artifacts
         uses: actions/upload-artifact@v4
         if: steps.organize.outputs.status == 'success' && !cancelled()
         with:
@@ -136,21 +133,19 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cd zwrt/bin/targets/${TARGET}/${SUBTARGET}
-          cat > release.txt <<EOF
-          - 源码：${REPO_URL} (${REPO_BRANCH})
-          - 机型：${DEVICE}
-          - 目标：${TARGET}/${SUBTARGET}
-          - 编译日期：${FILE_DATE}
-
-          **initramfs.itb**：内存引导验证用，不写 flash，先 tftp 加载确认能起来
-          **squashfs-sysupgrade.bin**：持久化刷写包
-
-          > G7615TV2 刷写前需将引导变量改为 16M @0x1700000 + 216M UBI，
-          > 不要照抄联通版 ttl-flash-g7615v2.md 的分区偏移。
-          EOF
+          cd "zwrt/bin/targets/${TARGET}/${SUBTARGET}"
+          {
+            echo "- 源码：${REPO_URL} (${REPO_BRANCH})"
+            echo "- 机型：${DEVICE}"
+            echo "- 目标：${TARGET}/${SUBTARGET}"
+            echo "- 编译时间：${FILE_DATE}"
+            echo ""
+            echo "initramfs.itb：内存引导验证用，不写 flash，先用 tftp 加载确认能起来"
+            echo "squashfs-sysupgrade.bin：持久化刷写包"
+            echo ""
+            echo "G7615TV2 刷写前需将引导变量改为 16M @0x1700000 + 216M UBI，不要照抄联通版 ttl-flash-g7615v2.md 的偏移。"
+          } > release.txt
           gh release create "${FILE_DATE}-ZWRT-${DEVICE}" \
             --title "${FILE_DATE} ZWRT ${DEVICE}" \
             --notes-file release.txt \
             *"${DEVICE}"*
-        
