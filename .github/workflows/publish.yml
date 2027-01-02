@@ -1,0 +1,56 @@
+name: Publish artifact as Release
+
+# 把某次编译已经上传的 artifact 直接发成 Release，不用重新编译。
+# 触发方式：修改 .publish-trigger 文件（KEY=VALUE 格式）并向 main 推送。
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths: [ '.publish-trigger' ]
+
+jobs:
+  publish:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+      - name: 检出
+        uses: actions/checkout@v4
+
+      - name: 读取参数
+        run: |
+          cat .publish-trigger >> $GITHUB_ENV
+          echo "run=$RUN_ID artifact=$ARTIFACT tag=$TAG"
+          test -n "$RUN_ID" && test -n "$ARTIFACT" && test -n "$TAG"
+
+      - name: 下载 artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh run download "$RUN_ID" -R "${{ github.repository }}" -n "$ARTIFACT" -D "$GITHUB_WORKSPACE/out"
+          echo "==== 取到的文件 ===="
+          ls -lh "$GITHUB_WORKSPACE/out"
+
+      - name: 创建 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          {
+            echo "- 源码：https://github.com/fxfall/ZWRT (master)"
+            echo "- 机型：zte_g7615tv2（ZTE ZXHN G7615TV2，电信 XE 版 vid=162，ZX279133）"
+            echo "- 编译环境：GitHub Actions / ubuntu-22.04"
+            echo ""
+            echo '*-initramfs.itb：内存引导验证用，不写 flash，先用 tftp 加载确认能起来、串口能进系统。'
+            echo '*-squashfs-sysupgrade.bin：持久化刷写包。'
+            echo ""
+            echo "**刷写前注意**"
+            echo ""
+            echo "1. 引导变量必须是 16M @0x1700000 + 216M UBI，不要照拄仓库里联通版 ttl-flash-g7615v2.md 的偏移（那是 7615V2 的分区表，跟 TV2 不一样）。"
+            echo "2. u-boot、parameter tags、wlan、usercfg、others 五个分区绝对不能擦。"
+            echo "3. 先用 initramfs 内存引导跑一轮，确认网口、2.5G PHY、双 MT7916 无线、LED/按键都对，再考虑写 flash。"
+          } > notes.txt
+          gh release create "$TAG" --title "ZWRT for ZXHN G7615TV2 ($TAG)" --notes-file notes.txt "./out"/*
