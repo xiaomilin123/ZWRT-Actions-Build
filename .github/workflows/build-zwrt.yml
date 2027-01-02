@@ -1,7 +1,7 @@
 name: Build ZWRT Firmware
 
 # 手动触发：Actions -> Build ZWRT Firmware -> Run workflow
-# 也可向 build 分支推送一次 commit 自动触发
+# 或向 build 分支推送一次 commit 自动触发
 on:
   workflow_dispatch:
     inputs:
@@ -19,6 +19,11 @@ on:
         default: 'zte_g7615tv2'
   push:
     branches: [ build ]
+
+# 同分支重复触发时取消旧运行，避免多个 run 并行白烧 runner
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   REPO_URL: https://github.com/fxfall/ZWRT.git
@@ -73,6 +78,17 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      - name: 打补丁（修复已知编译错误）
+        run: |
+          cd zwrt
+          # libffi: host vendor triple 被 config.sub 规范化为 aarch64-unknown-linux-musl，
+          # 导致 Build/InstallDev 里 aarch64-openwrt-linux*/fficonfig.h 匹配不到而中止
+          patch -p1 --forward --batch < "$GITHUB_WORKSPACE/patches/libffi-drop-fficonfig.patch"
+          if grep -q "fficonfig.h" feeds/packages/libs/libffi/Makefile; then
+            echo "!! libffi 补丁未生效"; exit 1
+          fi
+          echo "补丁已生效"
+
       - name: 生成 .config
         run: |
           cd zwrt
@@ -109,8 +125,9 @@ jobs:
 
       - name: 整理产物
         id: organize
-        if: (!cancelled())
+        if: success()
         run: |
+          test -n "${FILE_DATE}" || { echo "!! FILE_DATE 为空，编译未成功"; exit 1; }
           cd "zwrt/bin/targets/${TARGET}/${SUBTARGET}"
           rm -rf packages
           ls -lh
@@ -120,19 +137,22 @@ jobs:
             mv "$f" "${FILE_DATE}-ZWRT-${DEVICE}${suffix}"
           done
           ls -lh
+          count=$(ls ./*"${DEVICE}"* 2>/dev/null | wc -l)
+          echo "产物数量: $count"
+          [ "$count" -gt 0 ] || exit 1
           echo "FIRMWARE=$PWD" >> $GITHUB_ENV
           echo "status=success" >> $GITHUB_OUTPUT
 
       - name: 上传 Artifacts
         uses: actions/upload-artifact@v4
-        if: steps.organize.outputs.status == 'success' && !cancelled()
+        if: steps.organize.outputs.status == 'success'
         with:
           name: ${{ env.FILE_DATE }}-ZWRT-${{ env.DEVICE }}
           path: ${{ env.FIRMWARE }}
           retention-days: 30
 
       - name: 发布到 Release
-        if: steps.organize.outputs.status == 'success' && !cancelled()
+        if: steps.organize.outputs.status == 'success'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -148,7 +168,8 @@ jobs:
             echo ""
             echo "G7615TV2 刷写前需将引导变量改为 16M @0x1700000 + 216M UBI，不要照抄联通版 ttl-flash-g7615v2.md 的偏移。"
           } > release.txt
+          # 用 ./ 前缀，避免文件名被 gh 当成命令行参数解析
           gh release create "${FILE_DATE}-ZWRT-${DEVICE}" \
             --title "${FILE_DATE} ZWRT ${DEVICE}" \
             --notes-file release.txt \
-            *"${DEVICE}"*
+            ./*"${DEVICE}"*
