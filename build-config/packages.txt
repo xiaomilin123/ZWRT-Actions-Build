@@ -1,9 +1,10 @@
 # 一行一个包名，不带 CONFIG_PACKAGE_ 前缀，=y 会自动补
-# 行首加 ! = 必选：defconfig 没保留就立刻失败退出（避免白跑几小时）
-# 不加 ! = 可选：依赖不满足会被自动丢弃，不影响出固件
-# 注释用 #，行首行尾空格会自动删
+# 行首 ! = 必开：defconfig 没保留就立刻失败退出
+# 行首 - = 必关：强制写成 "# CONFIG_PACKAGE_xxx is not set"
+# 不加前缀 = 可选：依赖不满足会被自动丢弃，不影响出固件
+# 注释用 #
 
-# ---------- 必选：没有就不成固件 ----------
+# ---------- 必开：没有就不成固件 ----------
 !luci
 !firewall4
 !luci-app-firewall
@@ -15,14 +16,22 @@
 !luci-app-package-manager
 !luci-i18n-package-manager-zh-cn
 
-# ---------- 必选：无线回程/组网（G7615TV2 没有线回程可用） ----------
-# 注意 fkalf/zmesh 的目录名虽然叫 zmesh，但顶层没有 zmesh 这个包，
-# 包名分别是 zmeshd-ir / zmeshd / zmesh-ctl / zmesh-mod-*，不要写 CONFIG_PACKAGE_zmesh
+# ---------- 必开：无线回程/组网（G7615TV2 没有线回程可用） ----------
+# 注意 fxfall/zmesh 目录名叫 zmesh，但顶层没有 zmesh 这个包，
+# 包名是 zmeshd-ir / zmeshd / zmesh-ctl / zmesh-mod-*，不要写 CONFIG_PACKAGE_zmesh
 !zmeshd
 !zmesh-ctl
 !luci-app-zmesh
 
-# ---------- 可选：ssr-plus 子选项 ----------
+# ---------- 必关：aarch64 下 ssr-plus 默认选 rust 版 shadowsocks ----------
+# shadowsocks-rust 带 PKG_BUILD_DEPENDS:=rust/host，等于在 4 核机上从零编 Rust 编译器，
+# 实测报 "package/feeds/packages/rust [host] failed to build"。固件里用 libev 版即可。
+-luci-app-ssr-plus_INCLUDE_Shadowsocks_Rust_Client
+-luci-app-ssr-plus_INCLUDE_Shadowsocks_Rust_Server
+-shadowsocks-rust-sslocal
+-shadowsocks-rust-ssserver
+
+# ---------- 可选：ssr-plus 子选项（libev / 非 rust 实现） ----------
 luci-app-ssr-plus_INCLUDE_Xray
 luci-app-ssr-plus_INCLUDE_ChinaDNS_NG
 luci-app-ssr-plus_INCLUDE_DNS2SOCKS
