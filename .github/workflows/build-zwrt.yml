@@ -109,15 +109,24 @@ jobs:
           if grep -q 'fficonfig\.h' "$F"; then echo "!! 仍有 fficonfig.h 引用"; exit 1; fi
           echo "[patch] 校验通过"
 
-      - name: 生成 .config（默认基础 + LuCI + UPnP 等插件）
+      - name: 生成 .config（对齐 LEDE zx279133 清单）
         run: |
           cd zwrt
 
-          # ---- 第一段：只写目标机型，让 OpenWrt 生成该机型的默认配置并做依赖解析 ----
+          # ---- 第一段：目标 + 目标级选项（对齐 coolsnowwolf/lede 的 build-zte-zx279133.yml）----
+          # 刻意不开 MULTI_PROFILE / ALL_PROFILES / PER_DEVICE_ROOTFS：
+          # 本 subtarget 有 60+ 个 community 机型，全编必然撞 350 分钟超时。
+          # 其余 target 级选项与 LEDE 保持一致。
           {
             echo "CONFIG_TARGET_${TARGET}=y"
             echo "CONFIG_TARGET_${TARGET}_${SUBTARGET}=y"
             echo "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y"
+            echo "CONFIG_TARGET_ROOTFS_INITRAMFS=y"
+            echo "CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y"
+            echo "CONFIG_TARGET_ROOTFS_SQUASHFS=y"
+            echo "CONFIG_JSON_OVERVIEW_IMAGE_INFO=y"
+            echo "CONFIG_USE_APK=y"
+            echo "CONFIG_LUCI_LANG_zh_Hans=y"
           } > .config
           make defconfig
           echo "==== 选中的机型 ===="
@@ -127,22 +136,34 @@ jobs:
           fi
 
           # ---- 第二段：插件必须在 defconfig 之后追加，否则会被默认值覆盖 ----
-          # 必选：名字已核对存在于 fxfall/luci（pin 7820df4）与 immortalwrt/packages（pin 3f37537），缺一个就中止
+          # 必选：已核对存在于 fxfall/luci(pin 7820df4) / immortalwrt-packages(pin 3f37537)，
+          # 名称或依赖对不上就立即失败，避免白跑两小时。
           REQUIRED=(
             "CONFIG_PACKAGE_luci=y"
+            "CONFIG_PACKAGE_firewall4=y"
             "CONFIG_PACKAGE_luci-app-firewall=y"
             "CONFIG_PACKAGE_luci-app-upnp=y"
             "CONFIG_PACKAGE_luci-i18n-base-zh-cn=y"
             "CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y"
             "CONFIG_PACKAGE_luci-i18n-upnp-zh-cn=y"
+            "CONFIG_PACKAGE_luci-app-package-manager=y"
+            "CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y"
           )
-          # 可选：feed 里有就编进去，没有只打印跳过，不影响成固件
+          # 可选：LEDE 清单里 ZWRT 也有对应包的，能编就编，依赖不满足会被 defconfig 自动丢弃
           OPTIONAL=(
+            "CONFIG_PACKAGE_luci-app-openclash=y"
+            "CONFIG_PACKAGE_xray-core=y"
+            "CONFIG_PACKAGE_luci-app-vsftpd=y"
+            "CONFIG_PACKAGE_luci-app-ksmbd=y"
+            "CONFIG_PACKAGE_luci-app-openvpn=y"
+            "CONFIG_PACKAGE_luci-app-vlmcsd=y"
+            "CONFIG_PACKAGE_luci-app-ramfree=y"
             "CONFIG_PACKAGE_luci-app-ttyd=y"
             "CONFIG_PACKAGE_luci-app-wol=y"
             "CONFIG_PACKAGE_luci-app-ddns=y"
-            "CONFIG_PACKAGE_luci-app-package-manager=y"
             "CONFIG_PACKAGE_luci-app-commands=y"
+            "CONFIG_PACKAGE_luci-app-statistics=y"
+            "CONFIG_PACKAGE_luci-app-nlbwmon=y"
           )
           printf '%s\n' "${REQUIRED[@]}" "${OPTIONAL[@]}" >> .config
           make defconfig
@@ -152,14 +173,31 @@ jobs:
           for o in "${REQUIRED[@]}"; do
             if grep -Fxq "$o" .config; then echo "  OK   $o"; else echo "  MISS $o"; miss=1; fi
           done
-          echo "==== 可选包结果 ===="
+          echo "==== 可选包结果（skip 表示依赖在本平台不满足，已自动丢弃）===="
           for o in "${OPTIONAL[@]}"; do
             if grep -Fxq "$o" .config; then echo "  OK   $o"; else echo "  skip $o"; fi
           done
           [ "$miss" -eq 0 ] || { echo "!! 必选包未生效，提前终止（省得白跑两小时）"; exit 1; }
 
+          # miniupnpd 是虚拟包，真实现在 iptables/nftables 两个变体里，单独校验
+          if grep -Eq '^CONFIG_PACKAGE_miniupnpd-(nftables|iptables)=y$' .config; then
+            echo "  OK   miniupnpd 变体：$(grep -Eo '^CONFIG_PACKAGE_miniupnpd-(nftables|iptables)=y$' .config | head -1)"
+          else
+            echo "  WARN 没有选中 miniupnpd 变体，UPnP 可能编不进去（继续，编译后看 manifest 确认）"
+          fi
+
+          echo "==== LEDE 清单中 ZWRT 不存在、已跳过的项 ===="
+          cat <<'EOF'
+            luci-app-ssr-plus         （LEDE 私有，ZWRT feeds 无此包）
+            luci-app-zte-iptv + i18n  （LEDE 私有，依赖 LEDE 的 zte-iptv-omcproxy/msd）
+            luci-app-zmesh / prplmesh（LEDE 私有 mesh 栈，ZWRT 用 ZTE_WIFI_MESH_PACKAGES）
+            default-settings          （LEDE 私有，改为选 luci-i18n-*-zh-cn 实现中文默认）
+            autocore-arm              （ZWRT 用 autocore）
+            luci-app-openvpn-server   （ZWRT 只有 luci-app-openvpn）
+          EOF
+
           echo "==== 本次实际编入的 Web/服务类包 ===="
-          grep -E '^CONFIG_PACKAGE_(luci|luci-app-|luci-i18n-|miniupnpd|uhttpd|ttyd|ddns-scripts)' .config | sort
+          grep -E '^CONFIG_PACKAGE_(luci|luci-app-|luci-i18n-|miniupnpd|uhttpd|ttyd|ddns-scripts|xray)' .config | sort
 
       - name: 下载源码包
         run: |
@@ -221,7 +259,8 @@ jobs:
             echo "- 机型：${DEVICE}"
             echo "- 目标：${TARGET}/${SUBTARGET}"
             echo "- 编译时间：${FILE_DATE}"
-            echo "- 已编入：LuCI 界面 + UPnP（miniupnpd）+ 中文语言包，另含 ttyd/wol/ddns/包管理（视 feed 可用性）"
+            echo "- 配置来源：对齐 coolsnowwolf/lede .github/workflows/build-zte-zx279133.yml 的包清单"
+            echo "- 已编入：LuCI + 中文语言包 + UPnP(miniupnpd) + 包管理(package-manager)，其余插件见 manifest"
             echo ""
             echo "initramfs.itb：内存引导验证用，不写 flash，先用 tftp 加载确认能起来"
             echo "squashfs-sysupgrade.bin：持久化刷写包"
