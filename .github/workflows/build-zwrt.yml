@@ -2,7 +2,7 @@ name: Build ZWRT Firmware
 
 # 手动触发：Actions -> Build ZWRT Firmware -> Run workflow（右侧分支下拉选 build）
 # 或向 build 分支推送一次 commit 自动触发
-# 注意：push 触发时使用的是被推 commit 里那份 workflow，main / build 必须保持一致
+# 注意：push 触发用的是被推 commit 里那份 workflow，main / build 必须保持一致
 # 插件清单在 build-config/packages.txt，补丁在 patches/，改这些不用动 workflow
 on:
   workflow_dispatch:
@@ -33,7 +33,6 @@ env:
   TARGET: ${{ github.event.inputs.target || 'zte' }}
   SUBTARGET: ${{ github.event.inputs.subtarget || 'zx279133' }}
   DEVICE: ${{ github.event.inputs.device || 'zte_g7615tv2' }}
-  # luci-app-ssr-plus 的上游独立源，固定提交保证可复现
   HELLOWORLD_REPO: https://github.com/fw876/helloworld.git
   HELLOWORLD_PIN: 2abdc9aa9e19607774dc9789709212b70b8607c6
 
@@ -45,8 +44,6 @@ jobs:
       contents: write
 
     steps:
-      # 必须检出本仓库：patches/ 和 build-config/ 都靠它落到 $GITHUB_WORKSPACE
-      # （之前漏了这一步，补丁文件一直是空的，清单文件也读不到）
       - name: 检出仓库（patches / build-config）
         uses: actions/checkout@v4
 
@@ -73,13 +70,11 @@ jobs:
             autoconf automake libtool pkg-config patch wget curl \
             swig intltool gperf xmlto xsltproc libglib2.0-dev
           sudo timedatectl set-timezone "$TZ"
-          echo "CPU=$(nproc) RAM=$(free -g | awk '/Mem:/{print $2}')GB DISK=$(df -h / | awk 'NR==2{print $4}')"
+          echo "CPU=$(nproc) RAM=$(free -g | awk '/Mem:/{print $2}')GB"
 
       - name: 校验仓库内辅助文件
         run: |
-          echo "WORKSPACE=$GITHUB_WORKSPACE"
           ls -l "$GITHUB_WORKSPACE/patches" "$GITHUB_WORKSPACE/build-config"
-          wc -l "$GITHUB_WORKSPACE/build-config/packages.txt"
           test -s "$GITHUB_WORKSPACE/patches/libffi-drop-fficonfig.patch" || { echo "!! 补丁文件缺失或为空"; exit 1; }
 
       - name: 克隆 ZWRT 最新源码
@@ -87,7 +82,6 @@ jobs:
           git clone --depth 1 -b "$REPO_BRANCH" "$REPO_URL" zwrt
           cd zwrt
           echo "SRC_REV=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
-          echo "源码版本: $(git log -1 --format='%h %s' | cut -c1-70)"
 
       - name: 更新并安装官方 feeds（4 个）
         run: |
@@ -98,12 +92,10 @@ jobs:
       - name: 接入 luci-app-ssr-plus（helloworld feeds + 依赖修补）
         run: |
           cd zwrt
-          # 1) 追加第 5 个 feed：fw876/helloworld（LEDE 的 ssr-plus 也源自这里）
           if ! grep -q '^src-git helloworld' feeds.conf.default; then
             echo "src-git helloworld ${HELLOWORLD_REPO}^${HELLOWORLD_PIN}" >> feeds.conf.default
           fi
           ./scripts/feeds update helloworld
-          # 2) 逐个装 ssr-plus 的必需运行依赖，单个缺失不拖垮整个步骤
           for p in luci-app-ssr-plus shadowsocksr-libev dns2tcp dns2socks chinadns-ng \
                    ipt2socks simple-obfs lua-neturl microsocks tcping resolveip; do
             if ./scripts/feeds install -p helloworld "$p" > /tmp/feeds-$p.log 2>&1; then
@@ -112,24 +104,18 @@ jobs:
               echo "  feed SKIP $p  ($(tail -1 /tmp/feeds-$p.log))"
             fi
           done
-          echo "==== helloworld 已装入 ===="
-          ls package/feeds/helloworld/ 2>/dev/null | tr '\n' ' '
-
-          # 3) 依赖修补：ZWRT 的 4 个 feeds 都没有 resolveip，剔掉这一项
           M=feeds/helloworld/luci-app-ssr-plus/Makefile
           if [ ! -d package/resolveip ] && ! ls -d package/feeds/*/resolveip >/dev/null 2>&1; then
             sed -i 's/+resolveip //' "$M"
             echo "[patch] 已从 LUCI_DEPENDS 移除 +resolveip"
           fi
-          echo "==== 修补后的 LUCI_DEPENDS（前 20 行）===="
-          sed -n '/^LUCI_DEPENDS/,/^$/p' "$M" | head -20
+          echo "==== ssr-plus 里 rust 相关默认值 ===="
+          grep -nE 'Shadowsocks_Rust|default PACKAGE_\$\{PKG_NAME\}_INCLUDE_Shadowsocks' "$M" | head -10
 
       - name: 打补丁（修复已知编译错误）
         run: |
           cd zwrt
           F=feeds/packages/libs/libffi/Makefile
-          echo "==== libffi 版本 ===="
-          grep -E '^PKG_(NAME|VERSION)=' "$F" || true
           cp "$F" /tmp/libffi.before
           if patch -p1 --forward --batch < "$GITHUB_WORKSPACE/patches/libffi-drop-fficonfig.patch"; then
             echo "[patch] 补丁应用成功"
@@ -137,7 +123,6 @@ jobs:
             echo "[patch] 无上下文匹配，改用通用的按行剔除"
           fi
           if grep -q 'fficonfig\.h' "$F"; then
-            echo "[patch] 通用修复：按行剔除 fficonfig.h 拷贝"
             awk '
               { b[NR]=$0 }
               END {
@@ -149,9 +134,6 @@ jobs:
               }' "$F" > /tmp/libffi.after
             cp /tmp/libffi.after "$F"
           fi
-          echo "==== InstallDev 段（修改后）===="
-          sed -n '/define Build\/InstallDev/,/^endef/p' "$F"
-          echo "==== 修改差异 ===="
           diff -u /tmp/libffi.before "$F" || true
           if grep -q 'fficonfig\.h' "$F"; then echo "!! 仍有 fficonfig.h 引用"; exit 1; fi
           echo "[patch] 校验通过"
@@ -159,9 +141,6 @@ jobs:
       - name: 生成 .config（目标 + 插件清单）
         run: |
           cd zwrt
-
-          # 刻意不开 MULTI_PROFILE / ALL_PROFILES / PER_DEVICE_ROOTFS：
-          # 本 subtarget 有 60+ 个 community 机型，全编必然撞 350 分钟超时。
           {
             echo "CONFIG_TARGET_${TARGET}=y"
             echo "CONFIG_TARGET_${TARGET}_${SUBTARGET}=y"
@@ -174,70 +153,51 @@ jobs:
             echo "CONFIG_LUCI_LANG_zh_Hans=y"
           } > .config
           make defconfig
-          echo "==== 选中的机型 ===="
           grep -E "^CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_" .config
           if ! grep -q "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y" .config; then
             echo "!! 机型 ${DEVICE} 不存在或解析失败"; exit 1
           fi
 
-          # ---- 插件清单从 build-config/packages.txt 读，改包只改那个文件 ----
+          # ---- 清单语法：!name 必开 / name 可选 / -name 必须关 ----
           CONF="$GITHUB_WORKSPACE/build-config/packages.txt"
           [ -f "$CONF" ] || { echo "!! 缺少 $CONF"; exit 1; }
-          REQUIRED=(); OPTIONAL=()
+          REQUIRED=(); OPTIONAL=(); DISABLED=()
           while IFS= read -r raw || [ -n "$raw" ]; do
             line="${raw%%#*}"
             line="$(printf '%s' "$line" | tr -d ' \t\r')"
             if [ -z "$line" ]; then continue; fi
             case "$line" in
               !*) REQUIRED+=("CONFIG_PACKAGE_${line#!}=y") ;;
+              -*) DISABLED+=("${line#-}") ;;
               *)  OPTIONAL+=("CONFIG_PACKAGE_${line}=y") ;;
             esac
           done < "$CONF"
-          echo "清单：必选 ${#REQUIRED[@]} 项，可选 ${#OPTIONAL[@]} 项"
+          echo "清单：必开 ${#REQUIRED[@]} / 可选 ${#OPTIONAL[@]} / 必关 ${#DISABLED[@]}"
           printf '%s\n' "${REQUIRED[@]}" "${OPTIONAL[@]}" >> .config
+          for d in "${DISABLED[@]}"; do
+            sed -i "/^CONFIG_PACKAGE_${d}=/d" .config
+            echo "# CONFIG_PACKAGE_${d} is not set" >> .config
+          done
           make defconfig
 
-          echo "==== 必选包校验 ===="
+          echo "==== 必开包校验 ===="
           miss=0
           for o in "${REQUIRED[@]}"; do
             if grep -Fxq "$o" .config; then echo "  OK   $o"; else echo "  MISS $o"; miss=1; fi
           done
-          echo "==== 可选包结果（skip = 依赖不满足已被丢弃）===="
+          echo "==== 必关包校验 ===="
+          for d in "${DISABLED[@]}"; do
+            if grep -q "^CONFIG_PACKAGE_${d}=y" .config; then echo "  !! 没关掉 $d"; else echo "  OFF  $d"; fi
+          done
+          echo "==== 可选包结果 ===="
           for o in "${OPTIONAL[@]}"; do
             if grep -Fxq "$o" .config; then echo "  OK   $o"; else echo "  skip $o"; fi
           done
-
-          if ! grep -Fxq "CONFIG_PACKAGE_luci-app-ssr-plus=y" .config; then
-            echo "!! luci-app-ssr-plus 未被选中，逐项检查依赖："
-            for d in coreutils coreutils-base64 dns2tcp dnsmasq-full jq ip-full lua \
-                     lua-neturl libuci-lua microsocks tcping curl nping chinadns-ng xray-core \
-                     shadowsocks-libev-ss-redir shadowsocksr-libev-ssr-redir; do
-              if grep -Fxq "CONFIG_PACKAGE_${d}=y" .config; then echo "  dep OK   $d"; else echo "  dep MISS $d"; fi
-            done
-          fi
-          if ! grep -Fxq "CONFIG_PACKAGE_luci-app-zmesh=y" .config; then
-            echo "!! luci-app-zmesh 未被选中，逐项检查依赖："
-            for d in luci-base rpcd-mod-ucode ucode-mod-nl80211 zmeshd zmesh-ctl; do
-              if grep -Fxq "CONFIG_PACKAGE_${d}=y" .config; then echo "  dep OK   $d"; else echo "  dep MISS $d"; fi
-            done
-          fi
-          [ "$miss" -eq 0 ] || { echo "!! 必选包未生效，提前终止（省得白跑两三小时）"; exit 1; }
-
-          if grep -Eq '^CONFIG_PACKAGE_miniupnpd-(nftables|iptables)=y$' .config; then
-            echo "  OK   miniupnpd 变体：$(grep -Eo '^CONFIG_PACKAGE_miniupnpd-(nftables|iptables)=y$' .config | head -1)"
-          else
-            echo "  WARN 没有选中 miniupnpd 变体，UPnP 可能编不进去（继续，编译后看 manifest 确认）"
-          fi
-
-          echo "==== LEDE 清单中 ZWRT 不存在、已改用的项 ===="
-          cat <<'EOF'
-            luci-app-zte-iptv + i18n  -> ZWRT 原生 package/zte/luci-app-zte-iptv（已按原生符号选）
-            luci-app-zmesh / prplmesh -> ZWRT 原生 package/fxfall/zmesh（符号一致，已选）
-            default-settings          -> 不存在，用 luci-i18n-*-zh-cn 实现中文默认
-            autocore-arm              -> 不存在，ZWRT 用 autocore
-            luci-app-openvpn-server   -> 不存在，用 luci-app-openvpn
-            MULTI_PROFILE/ALL_PROFILES-> 不开（60+ 机型会撞 350 分钟超时）
-          EOF
+          echo "==== 确认不会被 rust 拖下水 ===="
+          for s in rust shadowsocks-rust-sslocal shadowsocks-rust-ssserver; do
+            if grep -q "^CONFIG_PACKAGE_${s}=y" .config; then echo "  !! 仍然选中 $s"; else echo "  OFF  $s"; fi
+          done
+          [ "$miss" -eq 0 ] || { echo "!! 必开包未生效"; exit 1; }
 
       - name: 预编译 ssr-plus（失败自动降级，不拖垮整轮）
         run: |
@@ -245,16 +205,14 @@ jobs:
           PKG=luci-app-ssr-plus
           if grep -q "^CONFIG_PACKAGE_${PKG}=y" .config; then
             DIR=$(find package -maxdepth 4 -type d -name "$PKG" 2>/dev/null | head -1 || true)
-            echo "ssr-plus 源码目录: ${DIR:-未找到}"
             if [ -n "$DIR" ]; then
               if make -j"$(nproc)" "${DIR}/compile" > /tmp/ssr.log 2>&1; then
                 echo "[preflight] ssr-plus 预编译通过"
               else
-                echo "[preflight] ssr-plus 预编译失败，末尾 80 行："
-                tail -80 /tmp/ssr.log
+                tail -60 /tmp/ssr.log
                 sed -i "/^CONFIG_PACKAGE_luci-app-ssr-plus=y/d;/^CONFIG_PACKAGE_luci-app-ssr-plus_/d" .config
                 make defconfig
-                echo "::warning::ssr-plus 预编译失败，已从本轮移除，其余插件照常编"
+                echo "::warning::ssr-plus 预编译失败，已从本轮移除"
               fi
             fi
           fi
@@ -263,42 +221,41 @@ jobs:
         run: |
           cd zwrt
           make download -j8
-          find dl -size -1024c -exec ls -l {} \;
           find dl -size -1024c -exec rm -f {} \;
 
       - name: 编译固件
         run: |
           cd zwrt
-          echo "$(nproc) 线程编译"
-          make -j$(nproc) || make -j1 || make -j1 V=s
+          # -j 失败后先用单线程重试一次（排并发引起的假失败），再带 V=s 出详细错
+          if make -j$(nproc); then
+            echo "[build] 并行编译成功"
+          elif make -j1; then
+            echo "[build] 并行失败，单线程重试成功"
+          else
+            echo "[build] 单线程也失败，下面输出详细错误"
+            make -j1 V=s
+          fi
           echo "FILE_DATE=$(date +'%Y.%m.%d-%H%M')" >> $GITHUB_ENV
-
-      - name: 磁盘使用情况
-        if: (!cancelled())
-        run: df -hT /
 
       - name: 整理产物
         id: organize
         if: success()
         run: |
-          test -n "${FILE_DATE}" || { echo "!! FILE_DATE 为空，编译未成功"; exit 1; }
+          test -n "${FILE_DATE}" || { echo "!! FILE_DATE 为空"; exit 1; }
           cd "zwrt/bin/targets/${TARGET}/${SUBTARGET}"
           rm -rf packages
-          ls -lh
           for f in *"${DEVICE}"*; do
             [ -f "$f" ] || continue
             suffix="${f#*${DEVICE}}"
             mv "$f" "${FILE_DATE}-ZWRT-${DEVICE}${suffix}"
           done
-          ls -lh
           count=$(ls ./*"${DEVICE}"* 2>/dev/null | wc -l)
           echo "产物数量: $count"
           [ "$count" -gt 0 ] || exit 1
-          echo "==== manifest 里关键包自检 ===="
           MF=$(ls ./*manifest* 2>/dev/null | head -1)
-          echo "manifest: ${MF:-未找到}"
           if [ -n "$MF" ]; then
-            for k in luci-app-ssr-plus luci-app-zmesh luci-app-upnp xray-core luci-app-openclash miniupnpd zmeshd; do
+            echo "==== manifest 关键包自检 ===="
+            for k in luci-app-ssr-plus luci-app-zmesh luci-app-upnp xray-core luci-app-openclash miniupnpd zmeshd shadowsocks-libev-ss-redir; do
               if grep -qi "$k" "$MF"; then echo "  IN   $k"; else echo "  OUT  $k"; fi
             done
           fi
@@ -322,20 +279,13 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           {
             echo "- 源码：${REPO_URL} (${REPO_BRANCH} @ ${SRC_REV})"
-            echo "- 机型：${DEVICE}"
-            echo "- 目标：${TARGET}/${SUBTARGET}"
+            echo "- 机型：${DEVICE} / ${TARGET}/${SUBTARGET}"
             echo "- 编译时间：${FILE_DATE}"
-            echo "- 配置来源：对齐 coolsnowwolf/lede build-zte-zx279133.yml，ssr-plus 取自 fw876/helloworld"
-            echo "- 插件清单：build-config/packages.txt（本 tag 对应的一份已贴在下方）"
+            echo "- ssr-plus 取自 fw876/helloworld，插件清单见 build-config/packages.txt"
             echo ""
             echo '```'
             cat "$GITHUB_WORKSPACE/build-config/packages.txt"
             echo '```'
-            echo ""
-            echo "initramfs.itb：内存引导验证用，不写 flash，先用 tftp 加载确认能起来"
-            echo "squashfs-sysupgrade.bin：持久化刷写包"
-            echo ""
-            echo "G7615TV2 刷写前需将引导变量改为 16M @0x1700000 + 216M UBI。"
           } > release.txt
           gh release create "${FILE_DATE}-ZWRT-${DEVICE}" \
             --title "${FILE_DATE} ZWRT ${DEVICE}" \
