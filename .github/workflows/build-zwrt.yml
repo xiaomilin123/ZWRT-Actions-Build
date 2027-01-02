@@ -1,8 +1,9 @@
 name: Build ZWRT Firmware
 
-# 手动触发：Actions -> Build ZWRT Firmware -> Run workflow
+# 手动触发：Actions -> Build ZWRT Firmware -> Run workflow（右侧分支下拉选 build）
 # 或向 build 分支推送一次 commit 自动触发
-# 注意：push 触发时使用的是 build 分支里那份 workflow，两个分支本文件必须一致
+# 注意：push 触发时使用的是被推 commit 里那份 workflow，main / build 必须保持一致
+# 插件清单不在本文件里，在 build-config/packages.txt，改包只改那个文件
 on:
   workflow_dispatch:
     inputs:
@@ -139,7 +140,7 @@ jobs:
           if grep -q 'fficonfig\.h' "$F"; then echo "!! 仍有 fficonfig.h 引用"; exit 1; fi
           echo "[patch] 校验通过"
 
-      - name: 生成 .config（LEDE 清单 + ssr-plus + ZWRT 原生 zmesh）
+      - name: 生成 .config（目标 + 插件清单）
         run: |
           cd zwrt
 
@@ -163,57 +164,20 @@ jobs:
             echo "!! 机型 ${DEVICE} 不存在或解析失败"; exit 1
           fi
 
-          REQUIRED=(
-            "CONFIG_PACKAGE_luci=y"
-            "CONFIG_PACKAGE_firewall4=y"
-            "CONFIG_PACKAGE_luci-app-firewall=y"
-            "CONFIG_PACKAGE_luci-app-upnp=y"
-            "CONFIG_PACKAGE_luci-app-ssr-plus=y"
-            "CONFIG_PACKAGE_luci-i18n-base-zh-cn=y"
-            "CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y"
-            "CONFIG_PACKAGE_luci-i18n-upnp-zh-cn=y"
-            "CONFIG_PACKAGE_luci-app-package-manager=y"
-            "CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y"
-            # 无线回程/组网：G7615TV2 没有有线回程可用，这几个是刚需
-            "CONFIG_PACKAGE_zmesh=y"
-            "CONFIG_PACKAGE_zmeshd=y"
-            "CONFIG_PACKAGE_zmesh-ctl=y"
-            "CONFIG_PACKAGE_luci-app-zmesh=y"
-          )
-          OPTIONAL=(
-            "CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Xray=y"
-            "CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ChinaDNS_NG=y"
-            "CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_DNS2SOCKS=y"
-            "CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ShadowsocksR_Libev_Client=y"
-            "CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ShadowsocksR_Libev_Server=y"
-            "CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_Libev_Client=y"
-            "CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_Simple_Obfs=y"
-            "CONFIG_PACKAGE_luci-app-ssr-plus_Nftables_Transparent_Proxy=y"
-            "CONFIG_PACKAGE_zmesh-backhaul=y"
-            "CONFIG_PACKAGE_zmesh-agent=y"
-            "CONFIG_PACKAGE_prplmesh=y"
-            "CONFIG_PACKAGE_prplmesh-helper=y"
-            "CONFIG_PACKAGE_luci-app-prism=y"
-            "CONFIG_PACKAGE_luci-app-flowproxy=y"
-            "CONFIG_PACKAGE_luci-app-openclash=y"
-            "CONFIG_PACKAGE_xray-core=y"
-            "CONFIG_PACKAGE_chinadns-ng=y"
-            "CONFIG_PACKAGE_luci-app-vsftpd=y"
-            "CONFIG_PACKAGE_luci-app-ksmbd=y"
-            "CONFIG_PACKAGE_luci-app-openvpn=y"
-            "CONFIG_PACKAGE_luci-app-vlmcsd=y"
-            "CONFIG_PACKAGE_luci-app-ramfree=y"
-            "CONFIG_PACKAGE_luci-app-ttyd=y"
-            "CONFIG_PACKAGE_luci-app-wol=y"
-            "CONFIG_PACKAGE_luci-app-ddns=y"
-            "CONFIG_PACKAGE_luci-app-commands=y"
-            "CONFIG_PACKAGE_luci-app-statistics=y"
-            "CONFIG_PACKAGE_luci-app-nlbwmon=y"
-            "CONFIG_PACKAGE_luci-app-zte-iptv=y"
-            "CONFIG_PACKAGE_luci-app-zte-pon=y"
-            "CONFIG_PACKAGE_luci-app-zte-sqm=y"
-            "CONFIG_PACKAGE_luci-app-fwupdate=y"
-          )
+          # ---- 插件清单从 build-config/packages.txt 读，改包只改那个文件 ----
+          CONF="$GITHUB_WORKSPACE/build-config/packages.txt"
+          [ -f "$CONF" ] || { echo "!! 缺少 $CONF"; exit 1; }
+          REQUIRED=(); OPTIONAL=()
+          while IFS= read -r raw || [ -n "$raw" ]; do
+            line="${raw%%#*}"
+            line="$(printf '%s' "$line" | tr -d ' \t\r')"
+            [ -z "$line" ] && continue
+            case "$line" in
+              !*) REQUIRED+=("CONFIG_PACKAGE_${line#!}=y") ;;
+              *)  OPTIONAL+=("CONFIG_PACKAGE_${line}=y") ;;
+            esac
+          done < "$CONF"
+          echo "清单：必选 ${#REQUIRED[@]} 项，可选 ${#OPTIONAL[@]} 项"
           printf '%s\n' "${REQUIRED[@]}" "${OPTIONAL[@]}" >> .config
           make defconfig
 
@@ -346,7 +310,11 @@ jobs:
             echo "- 目标：${TARGET}/${SUBTARGET}"
             echo "- 编译时间：${FILE_DATE}"
             echo "- 配置来源：对齐 coolsnowwolf/lede build-zte-zx279133.yml，ssr-plus 取自 fw876/helloworld"
-            echo "- 已编入：LuCI + 中文 + UPnP(miniupnpd) + ssr-plus/xray + zmesh 无线回程 + 包管理，完整清单见 manifest"
+            echo "- 插件清单：仓库 build-config/packages.txt（本 tag 对应的清单已在下面列出）"
+            echo ""
+            echo '```'
+            cat "$GITHUB_WORKSPACE/build-config/packages.txt"
+            echo '```'
             echo ""
             echo "initramfs.itb：内存引导验证用，不写 flash，先用 tftp 加载确认能起来"
             echo "squashfs-sysupgrade.bin：持久化刷写包"
