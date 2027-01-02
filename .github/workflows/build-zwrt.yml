@@ -32,6 +32,9 @@ env:
   TARGET: ${{ github.event.inputs.target || 'zte' }}
   SUBTARGET: ${{ github.event.inputs.subtarget || 'zx279133' }}
   DEVICE: ${{ github.event.inputs.device || 'zte_g7615tv2' }}
+  # luci-app-ssr-plus 的上游独立源，固定提交保证可复现
+  HELLOWORLD_REPO: https://github.com/fw876/helloworld.git
+  HELLOWORLD_PIN: 2abdc9aa9e19607774dc9789709212b70b8607c6
 
 jobs:
   build:
@@ -73,11 +76,34 @@ jobs:
           echo "SRC_REV=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
           echo "源码版本: $(git log -1 --format='%h %s' | cut -c1-70)"
 
-      - name: 更新并安装 feeds
+      - name: 更新并安装官方 feeds（4 个）
         run: |
           cd zwrt
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+
+      - name: 接入 luci-app-ssr-plus（helloworld feeds + 依赖修补）
+        run: |
+          cd zwrt
+          # 1) 追加第 5 个 feed：fw876/helloworld（LEDE 的 ssr-plus 也源自这里）
+          if ! grep -q '^src-git helloworld' feeds.conf.default; then
+            echo "src-git helloworld ${HELLOWORLD_REPO}^${HELLOWORLD_PIN}" >> feeds.conf.default
+          fi
+          ./scripts/feeds update helloworld
+          # 2) 只装 ssr-plus 及其必需的运行依赖，避免与 immortalwrt/packages 同名包冲突
+          ./scripts/feeds install -p helloworld \
+            luci-app-ssr-plus shadowsocksr-libev dns2tcp dns2socks chinadns-ng \
+            ipt2socks simple-obfs lua-neturl microsocks tcping
+
+          # 3) 依赖修补：ZWRT 的 4 个 feeds 都没有 resolveip，剔掉这一项
+          M=feeds/helloworld/luci-app-ssr-plus/Makefile
+          if [ ! -d package/resolveip ] && ! ls -d package/feeds/*/resolveip >/dev/null 2>&1; then
+            sed -i 's/+resolveip //' "$M"
+            echo "[patch] 已从 LUCI_DEPENDS 移除 +resolveip"
+          fi
+          echo "==== 修补后的 LUCI_DEPENDS ===="
+          sed -n '/^LUCI_DEPENDS/,/^$/p' "$M" | head -20
+          test -d package/feeds/helloworld/luci-app-ssr-plus && echo "[ok] ssr-plus 已装入 feeds"
 
       - name: 打补丁（修复已知编译错误）
         run: |
@@ -86,8 +112,6 @@ jobs:
           echo "==== libffi 版本 ===="
           grep -E '^PKG_(NAME|VERSION)=' "$F" || true
           cp "$F" /tmp/libffi.before
-          # libffi: host vendor triple 被 config.sub 规范化为 aarch64-unknown-linux-musl，
-          # Build/InstallDev 里的 aarch64-openwrt-linux*/fficonfig.h 匹配不到，cp 失败导致包编不过
           patch -p1 --forward --batch < "$GITHUB_WORKSPACE/patches/libffi-drop-fficonfig.patch" || echo "[patch] 标准补丁未应用（上下文不一致），改用通用修复"
           if grep -q 'fficonfig\.h' "$F"; then
             echo "[patch] 通用修复：按行剔除 fficonfig.h 拷贝"
@@ -109,14 +133,12 @@ jobs:
           if grep -q 'fficonfig\.h' "$F"; then echo "!! 仍有 fficonfig.h 引用"; exit 1; fi
           echo "[patch] 校验通过"
 
-      - name: 生成 .config（对齐 LEDE zx279133 清单）
+      - name: 生成 .config（对齐 LEDE zx279133 清单 + ssr-plus）
         run: |
           cd zwrt
 
-          # ---- 第一段：目标 + 目标级选项（对齐 coolsnowwolf/lede 的 build-zte-zx279133.yml）----
           # 刻意不开 MULTI_PROFILE / ALL_PROFILES / PER_DEVICE_ROOTFS：
           # 本 subtarget 有 60+ 个 community 机型，全编必然撞 350 分钟超时。
-          # 其余 target 级选项与 LEDE 保持一致。
           {
             echo "CONFIG_TARGET_${TARGET}=y"
             echo "CONFIG_TARGET_${TARGET}_${SUBTARGET}=y"
@@ -135,22 +157,26 @@ jobs:
             echo "!! 机型 ${DEVICE} 不存在或解析失败"; exit 1
           fi
 
-          # ---- 第二段：插件必须在 defconfig 之后追加，否则会被默认值覆盖 ----
-          # 必选：已核对存在于 fxfall/luci(pin 7820df4) / immortalwrt-packages(pin 3f37537)，
-          # 名称或依赖对不上就立即失败，避免白跑两小时。
           REQUIRED=(
             "CONFIG_PACKAGE_luci=y"
             "CONFIG_PACKAGE_firewall4=y"
             "CONFIG_PACKAGE_luci-app-firewall=y"
             "CONFIG_PACKAGE_luci-app-upnp=y"
+            "CONFIG_PACKAGE_luci-app-ssr-plus=y"
             "CONFIG_PACKAGE_luci-i18n-base-zh-cn=y"
             "CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y"
             "CONFIG_PACKAGE_luci-i18n-upnp-zh-cn=y"
             "CONFIG_PACKAGE_luci-app-package-manager=y"
             "CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y"
           )
-          # 可选：LEDE 清单里 ZWRT 也有对应包的，能编就编，依赖不满足会被 defconfig 自动丢弃
           OPTIONAL=(
+            "CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Xray=y"
+            "CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ChinaDNS_NG=y"
+            "CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_DNS2SOCKS=y"
+            "CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ShadowsocksR_Libev_Client=y"
+            "CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_ShadowsocksR_Libev_Server=y"
+            "CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_Libev_Client=y"
+            "CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_Simple_Obfs=y"
             "CONFIG_PACKAGE_luci-app-openclash=y"
             "CONFIG_PACKAGE_xray-core=y"
             "CONFIG_PACKAGE_luci-app-vsftpd=y"
@@ -173,13 +199,22 @@ jobs:
           for o in "${REQUIRED[@]}"; do
             if grep -Fxq "$o" .config; then echo "  OK   $o"; else echo "  MISS $o"; miss=1; fi
           done
-          echo "==== 可选包结果（skip 表示依赖在本平台不满足，已自动丢弃）===="
+          echo "==== 可选包结果 ===="
           for o in "${OPTIONAL[@]}"; do
             if grep -Fxq "$o" .config; then echo "  OK   $o"; else echo "  skip $o"; fi
           done
-          [ "$miss" -eq 0 ] || { echo "!! 必选包未生效，提前终止（省得白跑两小时）"; exit 1; }
 
-          # miniupnpd 是虚拟包，真实现在 iptables/nftables 两个变体里，单独校验
+          # ssr-plus 编不进去时，把依赖逐个点名，方便定位缺的是哪个包
+          if ! grep -Fxq "CONFIG_PACKAGE_luci-app-ssr-plus=y" .config; then
+            echo "!! luci-app-ssr-plus 未被选中，逐项检查依赖："
+            for d in coreutils coreutils-base64 dns2tcp dnsmasq-full jq ip-full lua \
+                     lua-neturl libuci-lua microsocks tcping shadowsocksr-libev-ssr-check \
+                     curl nping chinadns-ng xray-core; do
+              if grep -Fxq "CONFIG_PACKAGE_${d}=y" .config; then echo "  dep OK   $d"; else echo "  dep MISS $d"; fi
+            done
+          fi
+          [ "$miss" -eq 0 ] || { echo "!! 必选包未生效，提前终止（省得白跑两三小时）"; exit 1; }
+
           if grep -Eq '^CONFIG_PACKAGE_miniupnpd-(nftables|iptables)=y$' .config; then
             echo "  OK   miniupnpd 变体：$(grep -Eo '^CONFIG_PACKAGE_miniupnpd-(nftables|iptables)=y$' .config | head -1)"
           else
@@ -188,10 +223,9 @@ jobs:
 
           echo "==== LEDE 清单中 ZWRT 不存在、已跳过的项 ===="
           cat <<'EOF'
-            luci-app-ssr-plus         （LEDE 私有，ZWRT feeds 无此包）
             luci-app-zte-iptv + i18n  （LEDE 私有，依赖 LEDE 的 zte-iptv-omcproxy/msd）
             luci-app-zmesh / prplmesh（LEDE 私有 mesh 栈，ZWRT 用 ZTE_WIFI_MESH_PACKAGES）
-            default-settings          （LEDE 私有，改为选 luci-i18n-*-zh-cn 实现中文默认）
+            default-settings          （LEDE 私有，改为选 luci-i18n-*-zh-cn）
             autocore-arm              （ZWRT 用 autocore）
             luci-app-openvpn-server   （ZWRT 只有 luci-app-openvpn）
           EOF
@@ -249,8 +283,6 @@ jobs:
         if: steps.organize.outputs.status == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # 关键：不设 GH_REPO 时 gh 会按当前目录的 git remote 推断仓库，
-          # 产物目录在克隆下来的 fxfall/ZWRT 里，会被推到上游仓库并报 403
           GH_REPO: ${{ github.repository }}
         run: |
           cd "$GITHUB_WORKSPACE"
@@ -259,13 +291,13 @@ jobs:
             echo "- 机型：${DEVICE}"
             echo "- 目标：${TARGET}/${SUBTARGET}"
             echo "- 编译时间：${FILE_DATE}"
-            echo "- 配置来源：对齐 coolsnowwolf/lede .github/workflows/build-zte-zx279133.yml 的包清单"
-            echo "- 已编入：LuCI + 中文语言包 + UPnP(miniupnpd) + 包管理(package-manager)，其余插件见 manifest"
+            echo "- 配置来源：对齐 coolsnowwolf/lede build-zte-zx279133.yml，另接 fw876/helloworld(ssr-plus)"
+            echo "- 已编入：LuCI + 中文语言包 + UPnP(miniupnpd) + ssr-plus + 包管理，其余插件见 manifest"
             echo ""
             echo "initramfs.itb：内存引导验证用，不写 flash，先用 tftp 加载确认能起来"
             echo "squashfs-sysupgrade.bin：持久化刷写包"
             echo ""
-            echo "G7615TV2 刷写前需将引导变量改为 16M @0x1700000 + 216M UBI，不要照抄联通版 ttl-flash-g7615v2.md 的偏移。"
+            echo "G7615TV2 刷写前需将引导变量改为 16M @0x1700000 + 216M UBI。"
           } > release.txt
           gh release create "${FILE_DATE}-ZWRT-${DEVICE}" \
             --title "${FILE_DATE} ZWRT ${DEVICE}" \
