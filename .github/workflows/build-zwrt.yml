@@ -1,7 +1,8 @@
 name: Build ZWRT Firmware
 
-# 手动触发：Actions -> Build ZWRT Firmware -> Run workflow
+# 手动触发：Actions -> Run workflow
 # 或向 build 分支推送一次 commit 自动触发
+# 注意：push 触发时使用的是 build 分支里那份 workflow，所以两个分支上的本文件要保持一致
 on:
   workflow_dispatch:
     inputs:
@@ -20,7 +21,6 @@ on:
   push:
     branches: [ build ]
 
-# 同分支重复触发时取消旧运行，避免多个 run 并行白烧 runner
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -35,7 +35,6 @@ env:
 
 jobs:
   build:
-    # 4 vCPU / 7GB RAM，释放磁盘后约 50GB 可用
     runs-on: ubuntu-22.04
     timeout-minutes: 350
     permissions:
@@ -173,9 +172,12 @@ jobs:
       - name: 发布到 Release
         if: steps.organize.outputs.status == 'success'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 关键：不设 GH_REPO 时 gh 会按当前目录的 git remote 推断仓库，
+          # 而产物目录在克隆下来的 fxfall/ZWRT 里，会被容到上游仓库并 403
+          GH_REPO: ${{ github.repository }}
         run: |
-          cd "zwrt/bin/targets/${TARGET}/${SUBTARGET}"
+          cd "$GITHUB_WORKSPACE"
           {
             echo "- 源码：${REPO_URL} (${REPO_BRANCH})"
             echo "- 机型：${DEVICE}"
@@ -187,8 +189,7 @@ jobs:
             echo ""
             echo "G7615TV2 刷写前需将引导变量改为 16M @0x1700000 + 216M UBI，不要照抄联通版 ttl-flash-g7615v2.md 的偏移。"
           } > release.txt
-          # 用 ./ 前缀，避免文件名被 gh 当成命令行参数解析
           gh release create "${FILE_DATE}-ZWRT-${DEVICE}" \
             --title "${FILE_DATE} ZWRT ${DEVICE}" \
             --notes-file release.txt \
-            ./*"${DEVICE}"*
+            "${FIRMWARE}"/*"${DEVICE}"*
