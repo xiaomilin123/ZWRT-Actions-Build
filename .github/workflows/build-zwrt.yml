@@ -14,9 +14,10 @@ on:
   push:
     branches: [ build ]
 
+# cancel-in-progress 已改回 false：推送新 commit 不会杀掉正在跑的那一轮（方便并行对比）
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: zwrt-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   REPO_URL: https://github.com/fxfall/ZWRT.git
@@ -160,13 +161,18 @@ jobs:
             echo "# ${sym} is not set" >> .config
           done
 
-          # ---- rust 的真凶：luci-app-openclash 硬依赖 +ruby，而 ruby 在 aarch64 上
-          #      default y 的 CONFIG_RUBY_ENABLE_YJIT 会拉 PKG_BUILD_DEPENDS 里的 rust/host ----
+          # ---- 本轮实验：去掉 openclash（连带 ruby / ruby-yaml / dnsmasq-full）----
+          # openclash 是唯一把 ruby 拉进来的包，去掉它等于绕过 ruby 与它背后所有 host 编译。
+          # 想要 openclash 时把下面两行注掉即可。
+          sed -i '/^CONFIG_PACKAGE_luci-app-openclash=y/d' .config
+          echo "# CONFIG_PACKAGE_luci-app-openclash is not set" >> .config
+          echo "[config] 本轮不带 openclash"
+
+          # ---- rust 的另一条来源：ruby 在 aarch64 上默认开 YJIT -> rust/host，强制关掉 ----
           sed -i '/^CONFIG_RUBY_ENABLE_YJIT=/d' .config
           echo "# CONFIG_RUBY_ENABLE_YJIT is not set" >> .config
           make defconfig || { echo "!! defconfig 失败"; exit 1; }
 
-          # ---- 关掉所有无条件声明 rust/host 的包（ruby 例外：它只在 YJIT 下才需要 rust）----
           echo "==== 清理 rust 消费者 ===="
           killed=0
           for mk in $(grep -rlE 'rust/host' feeds/*/ --include=Makefile 2>/dev/null); do
@@ -200,12 +206,11 @@ jobs:
             if grep -Fxq "$o" .config; then echo "  OK   $o"; else echo "  skip $o"; fi
           done
           if [ "$miss" -ne 0 ]; then echo "!! 必开包未生效"; exit 1; fi
-          echo "==== rust / ruby 检查 ===="
+          echo "==== 关键开关 ===="
           if grep -q '^CONFIG_PACKAGE_rust=y' .config; then echo "  !! rust 仍被选中"; else echo "  OFF rust"; fi
-          if grep -q '^CONFIG_RUBY_ENABLE_YJIT=y' .config; then echo "  !! YJIT 仍开着（会拉 rust）"; else echo "  OFF RUBY_ENABLE_YJIT"; fi
-          if grep -q '^CONFIG_PACKAGE_ruby=y' .config; then echo "  ruby 在（openclash 依赖，正常）"; else echo "  ruby 不在"; fi
-          echo "==== shadowsocks 实现 ===="
-          grep -E '^CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks' .config || echo "  （无显式选择，走 choice 默认）"
+          if grep -q '^CONFIG_RUBY_ENABLE_YJIT=y' .config; then echo "  !! YJIT 仍开着"; else echo "  OFF RUBY_ENABLE_YJIT"; fi
+          if grep -q '^CONFIG_PACKAGE_ruby=y' .config; then echo "  ruby 在编译"; else echo "  OFF ruby（本轮已卸载 openclash）"; fi
+          if grep -q '^CONFIG_PACKAGE_luci-app-openclash=y' .config; then echo "  openclash 在"; else echo "  OFF luci-app-openclash"; fi
           echo "[config] 完成"
 
       - name: 预编译 ssr-plus（失败自动降级）
@@ -307,7 +312,7 @@ jobs:
           MF=$(ls ./*manifest* 2>/dev/null | head -1)
           if [ -n "$MF" ]; then
             echo "==== manifest 关键包 ===="
-            for k in luci-app-ssr-plus luci-app-zmesh luci-app-upnp xray-core luci-app-openclash miniupnpd zmeshd shadowsocks-libev-ss-redir; do
+            for k in luci-app-ssr-plus luci-app-zmesh luci-app-upnp xray-core miniupnpd zmeshd shadowsocks-libev-ss-redir; do
               if grep -qi "$k" "$MF"; then echo "  IN   $k"; else echo "  OUT  $k"; fi
             done
           fi
@@ -334,6 +339,7 @@ jobs:
             echo "- 机型：${DEVICE} / ${TARGET}/${SUBTARGET}"
             echo "- 编译时间：${FILE_DATE}"
             echo "- ssr-plus 取自 fw876/helloworld（libev 实现，rust 版 shadowsocks 与 ruby YJIT 已关）"
+            echo "- 本轮不带 luci-app-openclash"
             echo "- 插件清单见 build-config/packages.txt，内容附在下方"
             echo ""
             echo '```'
