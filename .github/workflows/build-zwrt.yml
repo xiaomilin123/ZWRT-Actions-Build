@@ -81,13 +81,32 @@ jobs:
       - name: 打补丁（修复已知编译错误）
         run: |
           cd zwrt
+          F=feeds/packages/libs/libffi/Makefile
+          echo "==== libffi 版本 ===="
+          grep -E '^PKG_(NAME|VERSION)=' "$F" || true
+          cp "$F" /tmp/libffi.before
           # libffi: host vendor triple 被 config.sub 规范化为 aarch64-unknown-linux-musl，
-          # 导致 Build/InstallDev 里 aarch64-openwrt-linux*/fficonfig.h 匹配不到而中止
-          patch -p1 --forward --batch < "$GITHUB_WORKSPACE/patches/libffi-drop-fficonfig.patch"
-          if grep -q "fficonfig.h" feeds/packages/libs/libffi/Makefile; then
-            echo "!! libffi 补丁未生效"; exit 1
+          # Build/InstallDev 里的 aarch64-openwrt-linux*/fficonfig.h 匹配不到，cp 失败导致包编不过
+          patch -p1 --forward --batch < "$GITHUB_WORKSPACE/patches/libffi-drop-fficonfig.patch" || echo "[patch] 标准补丁未应用（上下文不一致），改用通用修复"
+          if grep -q 'fficonfig\.h' "$F"; then
+            echo "[patch] 通用修复：按行剔除 fficonfig.h 拷贝"
+            awk '
+              { b[NR]=$0 }
+              END {
+                for (i=1;i<=NR;i++) if (b[i] ~ /fficonfig\.h/) {
+                  s[i]=1
+                  if (b[i] ~ /[\\]$/) { s[i-1]=1; s[i+1]=1 }
+                }
+                for (i=1;i<=NR;i++) if (!s[i]) print b[i]
+              }' "$F" > /tmp/libffi.after
+            cp /tmp/libffi.after "$F"
           fi
-          echo "补丁已生效"
+          echo "==== InstallDev 段（修改后）===="
+          sed -n '/define Build\/InstallDev/,/^endef/p' "$F"
+          echo "==== 修改差异 ===="
+          diff -u /tmp/libffi.before "$F" || true
+          if grep -q 'fficonfig\.h' "$F"; then echo "!! 仍有 fficonfig.h 引用"; exit 1; fi
+          echo "[patch] 校验通过"
 
       - name: 生成 .config
         run: |
