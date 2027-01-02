@@ -3,7 +3,7 @@ name: Build ZWRT Firmware
 # 手动触发：Actions -> Build ZWRT Firmware -> Run workflow（右侧分支下拉选 build）
 # 或向 build 分支推送一次 commit 自动触发
 # 注意：push 触发用的是被推 commit 里那份 workflow，main / build 必须保持一致
-# 插件清单在 build-config/packages.txt（! 必开 / - 必关 / 无前缀 可选）
+# 插件清单在 build-config/packages.txt（! 必开 / - 必关 / 无前缀 可选；必关支持包名或完整 CONFIG_ 符号）
 on:
   workflow_dispatch:
     inputs:
@@ -97,7 +97,6 @@ jobs:
             sed -i 's/+resolveip //' "$M"
             echo "[patch] 已移除 +resolveip"
           fi
-          # 删掉 aarch64 下默认选 shadowsocks-rust 的两条 default，否则会拉 host rust
           sed -i '/INCLUDE_Shadowsocks_Rust_Client if aarch64/d' "$M"
           sed -i '/INCLUDE_Shadowsocks_Rust_Server if aarch64/d' "$M"
           echo "==== 修补后剩余的 default ===="
@@ -120,7 +119,7 @@ jobs:
           if grep -q 'fficonfig\.h' "$F"; then echo "!! 补丁未生效"; exit 1; fi
           echo "[patch] libffi ok"
 
-      - name: 生成 .config（目标 + 清单 + 清掉 rust 消费者）
+      - name: 生成 .config（目标 + 清单 + 关掉 rust 来源）
         run: |
           cd zwrt
           {
@@ -153,15 +152,25 @@ jobs:
           echo "清单：必开 ${#REQ[@]} / 可选 ${#OPT[@]} / 必关 ${#DIS[@]}"
           printf '%s\n' "${REQ[@]}" "${OPT[@]}" >> .config
           for d in "${DIS[@]}"; do
-            sed -i "/^CONFIG_PACKAGE_${d}=/d" .config
-            echo "# CONFIG_PACKAGE_${d} is not set" >> .config
+            case "$d" in
+              CONFIG_*) sym="$d" ;;
+              *)        sym="CONFIG_PACKAGE_$d" ;;
+            esac
+            sed -i "/^${sym}=/d" .config
+            echo "# ${sym} is not set" >> .config
           done
+
+          # ---- rust 的真凶：luci-app-openclash 硬依赖 +ruby，而 ruby 在 aarch64 上
+          #      default y 的 CONFIG_RUBY_ENABLE_YJIT 会拉 PKG_BUILD_DEPENDS 里的 rust/host ----
+          sed -i '/^CONFIG_RUBY_ENABLE_YJIT=/d' .config
+          echo "# CONFIG_RUBY_ENABLE_YJIT is not set" >> .config
           make defconfig || { echo "!! defconfig 失败"; exit 1; }
 
-          # ---- 杀掉所有声明 rust/host 依赖的包及其子包 ----
+          # ---- 关掉所有无条件声明 rust/host 的包（ruby 例外：它只在 YJIT 下才需要 rust）----
           echo "==== 清理 rust 消费者 ===="
           killed=0
           for mk in $(grep -rlE 'rust/host' feeds/*/ --include=Makefile 2>/dev/null); do
+            case "$mk" in *lang/ruby/Makefile) echo "  SKIP $mk（仅 YJIT 时才需要 rust，已关 YJIT）"; continue ;; esac
             base=$(basename "$(dirname "$mk")")
             cands=$( { echo "$base"; grep -oE 'define Package/[^/[:space:]]+' "$mk" | awk -F/ '{print $2}'; } \
                      | sed -E 's/\$\([A-Za-z0-9_]+\)//g; s/\$\{[A-Za-z0-9_]+\}//g' | sort -u )
@@ -184,14 +193,17 @@ jobs:
             if grep -Fxq "$o" .config; then echo "  OK   $o"; else echo "  MISS $o"; miss=1; fi
           done
           for d in "${DIS[@]}"; do
-            if grep -q "^CONFIG_PACKAGE_${d}=y" .config; then echo "  !! 没关掉 $d"; else echo "  OFF  $d"; fi
+            case "$d" in CONFIG_*) sym="$d" ;; *) sym="CONFIG_PACKAGE_$d" ;; esac
+            if grep -q "^${sym}=y" .config; then echo "  !! 没关掉 $sym"; else echo "  OFF  $sym"; fi
           done
           for o in "${OPT[@]}"; do
             if grep -Fxq "$o" .config; then echo "  OK   $o"; else echo "  skip $o"; fi
           done
           if [ "$miss" -ne 0 ]; then echo "!! 必开包未生效"; exit 1; fi
-          echo "==== rust 残留检查 ===="
+          echo "==== rust / ruby 检查 ===="
           if grep -q '^CONFIG_PACKAGE_rust=y' .config; then echo "  !! rust 仍被选中"; else echo "  OFF rust"; fi
+          if grep -q '^CONFIG_RUBY_ENABLE_YJIT=y' .config; then echo "  !! YJIT 仍开着（会拉 rust）"; else echo "  OFF RUBY_ENABLE_YJIT"; fi
+          if grep -q '^CONFIG_PACKAGE_ruby=y' .config; then echo "  ruby 在（openclash 依赖，正常）"; else echo "  ruby 不在"; fi
           echo "==== shadowsocks 实现 ===="
           grep -E '^CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks' .config || echo "  （无显式选择，走 choice 默认）"
           echo "[config] 完成"
@@ -239,22 +251,30 @@ jobs:
             name=$(basename "$BAD")
             changed=0
             if [ "$name" = "rust" ]; then
-              for mk in $(grep -rlE 'rust/host' feeds/*/ --include=Makefile 2>/dev/null); do
-                base=$(basename "$(dirname "$mk")")
-                cands=$( { echo "$base"; grep -oE 'define Package/[^/[:space:]]+' "$mk" | awk -F/ '{print $2}'; } \
-                         | sed -E 's/\$\([A-Za-z0-9_]+\)//g; s/\$\{[A-Za-z0-9_]+\}//g' | sort -u )
-                for p in $cands; do
-                  [ -z "$p" ] && continue
-                  syms=$(grep -oE "^CONFIG_PACKAGE_${p}[A-Za-z0-9_.-]*=y$" .config | sed -E 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u)
-                  for sym in $syms; do
-                    esc=$(printf '%s' "$sym" | sed 's/[][\\.*^$/]/\\&/g')
-                    sed -i "/^CONFIG_PACKAGE_${esc}=y/d" .config
-                    echo "# CONFIG_PACKAGE_${sym} is not set" >> .config
-                    echo "  降级：关闭 rust 依赖包 $sym"
-                    changed=1
+              if grep -q '^CONFIG_RUBY_ENABLE_YJIT=y' .config; then
+                sed -i '/^CONFIG_RUBY_ENABLE_YJIT=/d' .config
+                echo "# CONFIG_RUBY_ENABLE_YJIT is not set" >> .config
+                echo "  降级：关闭 ruby YJIT（rust 的直接来源）"
+                changed=1
+              else
+                for mk in $(grep -rlE 'rust/host' feeds/*/ --include=Makefile 2>/dev/null); do
+                  case "$mk" in *lang/ruby/Makefile) continue ;; esac
+                  base=$(basename "$(dirname "$mk")")
+                  cands=$( { echo "$base"; grep -oE 'define Package/[^/[:space:]]+' "$mk" | awk -F/ '{print $2}'; } \
+                           | sed -E 's/\$\([A-Za-z0-9_]+\)//g; s/\$\{[A-Za-z0-9_]+\}//g' | sort -u )
+                  for p in $cands; do
+                    [ -z "$p" ] && continue
+                    syms=$(grep -oE "^CONFIG_PACKAGE_${p}[A-Za-z0-9_.-]*=y$" .config | sed -E 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u)
+                    for sym in $syms; do
+                      esc=$(printf '%s' "$sym" | sed 's/[][\\.*^$/]/\\&/g')
+                      sed -i "/^CONFIG_PACKAGE_${esc}=y/d" .config
+                      echo "# CONFIG_PACKAGE_${sym} is not set" >> .config
+                      echo "  降级：关闭 rust 依赖包 $sym"
+                      changed=1
+                    done
                   done
                 done
-              done
+              fi
             fi
             if [ "$name" != "rust" ] && grep -q "^CONFIG_PACKAGE_${name}=y" .config; then
               esc=$(printf '%s' "$name" | sed 's/[][\\.*^$/]/\\&/g')
@@ -313,7 +333,7 @@ jobs:
             echo "- 源码：${REPO_URL} (${REPO_BRANCH} @ ${SRC_REV})"
             echo "- 机型：${DEVICE} / ${TARGET}/${SUBTARGET}"
             echo "- 编译时间：${FILE_DATE}"
-            echo "- ssr-plus 取自 fw876/helloworld（已剔除 rust 版 shadowsocks，用 libev 实现）"
+            echo "- ssr-plus 取自 fw876/helloworld（libev 实现，rust 版 shadowsocks 与 ruby YJIT 已关）"
             echo "- 插件清单见 build-config/packages.txt，内容附在下方"
             echo ""
             echo '```'
