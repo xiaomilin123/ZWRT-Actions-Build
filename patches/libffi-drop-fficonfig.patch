@@ -1,0 +1,27 @@
+# 修复 libffi 3.4.x 在 ZWRT/OpenWrt 25.x 上编不过的问题
+#
+# 现象：
+#   cp .../aarch64-openwrt-linux*/fficonfig.h: No such file or directory
+# 原因：
+#   feeds/packages/libs/libffi/Makefile 的 Build/InstallDev 用
+#   $(PKG_BUILD_DIR)/$(GNU_TARGET_NAME)*/fficonfig.h 做 glob，
+#   而 config.sub 把 vendor 规范成 unknown 后，实际目录是
+#   aarch64-unknown-linux-musl，前缀对不上，cp 拿不到源文件→包编不过。
+# 做法：
+#   直接去掉这三行拷贝。fficonfig.h 只有静态链接 libffi 的场景需要，
+#   而本固件所有依赖 libffi 的包都是动态链接。
+# 适用：
+#   feeds/packages/libs/libffi（immortalwrt/packages pin 3f37537）
+#   在 zwrt 目录下执行 patch -p1 应用。
+
+--- a/feeds/packages/libs/libffi/Makefile
++++ b/feeds/packages/libs/libffi/Makefile
+@@ -74,8 +74,5 @@ define Build/InstallDev
+ 	$(INSTALL_DIR) $(1)/usr/include
+ 	$(CP) \
+ 		$(PKG_INSTALL_DIR)/usr/include/*.h \
+ 		$(1)/usr/include/
+-	$(CP) \
+-		$(PKG_BUILD_DIR)/$(GNU_TARGET_NAME)*/fficonfig.h \
+-		$(1)/usr/include/
+ endef
