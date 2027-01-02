@@ -3,7 +3,7 @@ name: Build ZWRT Firmware
 # 手动触发：Actions -> Build ZWRT Firmware -> Run workflow（右侧分支下拉选 build）
 # 或向 build 分支推送一次 commit 自动触发
 # 注意：push 触发时使用的是被推 commit 里那份 workflow，main / build 必须保持一致
-# 插件清单不在本文件里，在 build-config/packages.txt，改包只改那个文件
+# 插件清单在 build-config/packages.txt，补丁在 patches/，改这些不用动 workflow
 on:
   workflow_dispatch:
     inputs:
@@ -45,6 +45,11 @@ jobs:
       contents: write
 
     steps:
+      # 必须检出本仓库：patches/ 和 build-config/ 都靠它落到 $GITHUB_WORKSPACE
+      # （之前漏了这一步，补丁文件一直是空的，清单文件也读不到）
+      - name: 检出仓库（patches / build-config）
+        uses: actions/checkout@v4
+
       - name: 释放磁盘空间
         uses: jlumbroso/free-disk-space@main
         with:
@@ -69,6 +74,13 @@ jobs:
             swig intltool gperf xmlto xsltproc libglib2.0-dev
           sudo timedatectl set-timezone "$TZ"
           echo "CPU=$(nproc) RAM=$(free -g | awk '/Mem:/{print $2}')GB DISK=$(df -h / | awk 'NR==2{print $4}')"
+
+      - name: 校验仓库内辅助文件
+        run: |
+          echo "WORKSPACE=$GITHUB_WORKSPACE"
+          ls -l "$GITHUB_WORKSPACE/patches" "$GITHUB_WORKSPACE/build-config"
+          wc -l "$GITHUB_WORKSPACE/build-config/packages.txt"
+          test -s "$GITHUB_WORKSPACE/patches/libffi-drop-fficonfig.patch" || { echo "!! 补丁文件缺失或为空"; exit 1; }
 
       - name: 克隆 ZWRT 最新源码
         run: |
@@ -119,7 +131,11 @@ jobs:
           echo "==== libffi 版本 ===="
           grep -E '^PKG_(NAME|VERSION)=' "$F" || true
           cp "$F" /tmp/libffi.before
-          patch -p1 --forward --batch < "$GITHUB_WORKSPACE/patches/libffi-drop-fficonfig.patch" || echo "[patch] 标准补丁未应用（上下文不一致），改用通用修复"
+          if patch -p1 --forward --batch < "$GITHUB_WORKSPACE/patches/libffi-drop-fficonfig.patch"; then
+            echo "[patch] 补丁应用成功"
+          else
+            echo "[patch] 无上下文匹配，改用通用的按行剔除"
+          fi
           if grep -q 'fficonfig\.h' "$F"; then
             echo "[patch] 通用修复：按行剔除 fficonfig.h 拷贝"
             awk '
@@ -171,7 +187,7 @@ jobs:
           while IFS= read -r raw || [ -n "$raw" ]; do
             line="${raw%%#*}"
             line="$(printf '%s' "$line" | tr -d ' \t\r')"
-            [ -z "$line" ] && continue
+            if [ -z "$line" ]; then continue; fi
             case "$line" in
               !*) REQUIRED+=("CONFIG_PACKAGE_${line#!}=y") ;;
               *)  OPTIONAL+=("CONFIG_PACKAGE_${line}=y") ;;
@@ -228,7 +244,7 @@ jobs:
           cd zwrt
           PKG=luci-app-ssr-plus
           if grep -q "^CONFIG_PACKAGE_${PKG}=y" .config; then
-            DIR=$(find package -maxdepth 4 -type d -name "$PKG" 2>/dev/null | head -1)
+            DIR=$(find package -maxdepth 4 -type d -name "$PKG" 2>/dev/null | head -1 || true)
             echo "ssr-plus 源码目录: ${DIR:-未找到}"
             if [ -n "$DIR" ]; then
               if make -j"$(nproc)" "${DIR}/compile" > /tmp/ssr.log 2>&1; then
@@ -310,7 +326,7 @@ jobs:
             echo "- 目标：${TARGET}/${SUBTARGET}"
             echo "- 编译时间：${FILE_DATE}"
             echo "- 配置来源：对齐 coolsnowwolf/lede build-zte-zx279133.yml，ssr-plus 取自 fw876/helloworld"
-            echo "- 插件清单：仓库 build-config/packages.txt（本 tag 对应的清单已在下面列出）"
+            echo "- 插件清单：build-config/packages.txt（本 tag 对应的一份已贴在下方）"
             echo ""
             echo '```'
             cat "$GITHUB_WORKSPACE/build-config/packages.txt"
