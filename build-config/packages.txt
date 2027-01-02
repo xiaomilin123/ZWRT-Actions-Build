@@ -1,6 +1,7 @@
 # 一行一个包名，不带 CONFIG_PACKAGE_ 前缀，=y 会自动补
 # 行首 ! = 必开：defconfig 没保留就立刻失败退出
-# 行首 - = 必关：强制写成 "# CONFIG_PACKAGE_xxx is not set"
+# 行首 - = 必关：强制写成 "# xxx is not set"；写包名自动补 CONFIG_PACKAGE_，
+#             写完整 CONFIG_XXX 则原样使用（用于 RUBY_ENABLE_YJIT 这类非包符号）
 # 不加前缀 = 可选：依赖不满足会被自动丢弃，不影响出固件
 # 注释用 #
 
@@ -30,6 +31,12 @@
 -luci-app-ssr-plus_INCLUDE_Shadowsocks_Rust_Server
 -shadowsocks-rust-sslocal
 -shadowsocks-rust-ssserver
+
+# ---------- 必关：ruby 的 YJIT（rust 被拉起的真凶） ----------
+# 链路：luci-app-openclash 硬依赖 +ruby → feeds/packages/lang/ruby 在 aarch64 上
+# default y 的 CONFIG_RUBY_ENABLE_YJIT → PKG_BUILD_DEPENDS 里的 RUBY_ENABLE_YJIT:rust/host 生效
+# → host rust 又被编。关掉 YJIT 后 ruby 照常运行，只是不做 JIT，rust 不再需要。
+-CONFIG_RUBY_ENABLE_YJIT
 
 # ---------- 可选：ssr-plus 子选项（libev / 非 rust 实现） ----------
 luci-app-ssr-plus_INCLUDE_Xray
