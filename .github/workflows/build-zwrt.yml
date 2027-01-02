@@ -92,30 +92,32 @@ jobs:
           done
 
           M=feeds/helloworld/luci-app-ssr-plus/Makefile
-          # 依赖修补：ZWRT 的 feeds 都没有 resolveip
+          test -s "$M" || { echo "!! ssr-plus Makefile 不存在"; exit 1; }
           if [ ! -d package/resolveip ] && ! ls -d package/feeds/*/resolveip >/dev/null 2>&1; then
             sed -i 's/+resolveip //' "$M"
             echo "[patch] 已移除 +resolveip"
           fi
-          # 关键：删掉 aarch64 下默认选 shadowsocks-rust 的两条 default，
-          # 否则会拉 host rust（= 在 4 核机上从零编 Rust 编译器，实测必挂）
-          sed -i '/default PACKAGE_$(PKG_NAME)_INCLUDE_Shadowsocks_Rust_Client if aarch64 || x86_64/d' "$M"
-          sed -i '/default PACKAGE_$(PKG_NAME)_INCLUDE_Shadowsocks_Rust_Server if aarch64/d' "$M"
+          sed -i '/INCLUDE_Shadowsocks_Rust_Client if aarch64/d' "$M"
+          sed -i '/INCLUDE_Shadowsocks_Rust_Server if aarch64/d' "$M"
           echo "==== 修补后剩余的 default ===="
           grep -n 'default PACKAGE_' "$M" || true
-          grep -q 'INCLUDE_Shadowsocks_Rust_Client if aarch64' "$M" && { echo "!! rust 默认值未删干净"; exit 1; }
+          if grep -q 'INCLUDE_Shadowsocks_Rust_Client if aarch64' "$M"; then
+            echo "!! rust 默认值未删干净"
+            exit 1
+          fi
+          echo "[patch] ssr-plus rust 默认值已清除"
 
       - name: libffi 补丁
         run: |
           cd zwrt
           F=feeds/packages/libs/libffi/Makefile
-          cp "$F" /tmp/libffi.before
           patch -p1 --forward --batch < "$GITHUB_WORKSPACE/patches/libffi-drop-fficonfig.patch" || echo "[patch] 上下文不匹配，改用按行剔除"
           if grep -q 'fficonfig\.h' "$F"; then
             awk '{ b[NR]=$0 } END { for (i=1;i<=NR;i++) if (b[i] ~ /fficonfig\.h/) { s[i]=1; if (b[i] ~ /[\\]$/) { s[i-1]=1; s[i+1]=1 } } for (i=1;i<=NR;i++) if (!s[i]) print b[i] }' "$F" > /tmp/x
             cp /tmp/x "$F"
           fi
-          grep -q 'fficonfig\.h' "$F" && { echo "!! 补丁未生效"; exit 1; } || echo "[patch] libffi ok"
+          if grep -q 'fficonfig\.h' "$F"; then echo "!! 补丁未生效"; exit 1; fi
+          echo "[patch] libffi ok"
 
       - name: 生成 .config（目标 + 清单 + 清掉 rust 消费者）
         run: |
@@ -135,7 +137,7 @@ jobs:
           grep -q "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y" .config || { echo "!! 机型不存在"; exit 1; }
 
           CONF="$GITHUB_WORKSPACE/build-config/packages.txt"
-          [ -f "$CONF" ] || { echo "!! 缺少清单"; exit 1; }
+          test -f "$CONF" || { echo "!! 缺少清单"; exit 1; }
           REQ=(); OPT=(); DIS=()
           while IFS= read -r raw || [ -n "$raw" ]; do
             line="${raw%%#*}"
@@ -153,30 +155,45 @@ jobs:
             sed -i "/^CONFIG_PACKAGE_${d}=/d" .config
             echo "# CONFIG_PACKAGE_${d} is not set" >> .config
           done
-          make defconfig
+          make defconfig || { echo "!! defconfig 失败"; exit 1; }
 
-          # ---- 杀掉所有声明 rust/host 依赖的包（含它们的子包符号）----
+          # ---- 杀掉所有声明 rust/host 依赖的包及其子包 ----
           echo "==== 清理 rust 消费者 ===="
           killed=0
           for mk in $(grep -rlE 'rust/host' feeds/*/ --include=Makefile 2>/dev/null); do
-            for p in $(grep -oE 'define Package/[^/[:space:]]+' "$mk" | awk -F/ '{print $3}' | sort -u); do
-              if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
-                echo "  关闭 $p （$mk 需要 rust/host）"
-                sed -i "/^CONFIG_PACKAGE_${p}=y/d" .config
-                echo "# CONFIG_PACKAGE_${p} is not set" >> .config
+            base=$(basename "$(dirname "$mk")")
+            cands=$( { echo "$base"; grep -oE 'define Package/[^/[:space:]]+' "$mk" | awk -F/ '{print $2}'; } \
+                     | sed -E 's/\$\([A-Za-z0-9_]+\)//g; s/\$\{[A-Za-z0-9_]+\}//g' | sort -u )
+            for p in $cands; do
+              [ -z "$p" ] && continue
+              syms=$(grep -oE "^CONFIG_PACKAGE_${p}[A-Za-z0-9_.-]*=y$" .config | sed -E 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u)
+              for sym in $syms; do
+                esc=$(printf '%s' "$sym" | sed 's/[][\\.*^$/]/\\&/g')
+                sed -i "/^CONFIG_PACKAGE_${esc}=y/d" .config
+                echo "# CONFIG_PACKAGE_${sym} is not set" >> .config
+                echo "  关闭 $sym （$mk 需要 rust/host）"
                 killed=1
-              fi
+              done
             done
           done
-          if [ $killed -eq 1 ]; then make defconfig; fi
+          if [ $killed -eq 1 ]; then make defconfig || true; fi
 
           miss=0
-          for o in "${REQ[@]}"; do grep -Fxq "$o" .config && echo "  OK   $o" || { echo "  MISS $o"; miss=1; }; done
-          for d in "${DIS[@]}"; do grep -q "^CONFIG_PACKAGE_${d}=y" .config && echo "  !! 没关掉 $d" || echo "  OFF  $d"; done
-          for o in "${OPT[@]}"; do grep -Fxq "$o" .config && echo "  OK   $o" || echo "  skip $o"; done
-          [ "$miss" -eq 0 ] || { echo "!! 必开包未生效"; exit 1; }
+          for o in "${REQ[@]}"; do
+            if grep -Fxq "$o" .config; then echo "  OK   $o"; else echo "  MISS $o"; miss=1; fi
+          done
+          for d in "${DIS[@]}"; do
+            if grep -q "^CONFIG_PACKAGE_${d}=y" .config; then echo "  !! 没关掉 $d"; else echo "  OFF  $d"; fi
+          done
+          for o in "${OPT[@]}"; do
+            if grep -Fxq "$o" .config; then echo "  OK   $o"; else echo "  skip $o"; fi
+          done
+          if [ "$miss" -ne 0 ]; then echo "!! 必开包未生效"; exit 1; fi
           echo "==== rust 残留检查 ===="
-          grep -q '^CONFIG_PACKAGE_rust=y' .config && echo "  !! rust 仍被选中" || echo "  OFF rust"
+          if grep -q '^CONFIG_PACKAGE_rust=y' .config; then echo "  !! rust 仍被选中"; else echo "  OFF rust"; fi
+          echo "==== shadowsocks 实现 ===="
+          grep -E '^CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks' .config || echo "  （无显式选择，走 choice 默认）"
+          echo "[config] 完成"
 
       - name: 预编译 ssr-plus（失败自动降级）
         run: |
@@ -186,7 +203,7 @@ jobs:
             if [ -n "$DIR" ] && ! make -j"$(nproc)" "${DIR}/compile" > /tmp/ssr.log 2>&1; then
               tail -40 /tmp/ssr.log
               sed -i '/^CONFIG_PACKAGE_luci-app-ssr-plus=y/d;/^CONFIG_PACKAGE_luci-app-ssr-plus_/d' .config
-              make defconfig
+              make defconfig || true
               echo "::warning::ssr-plus 预编译失败，已移除"
             else
               echo "[preflight] ssr-plus ok"
@@ -196,8 +213,9 @@ jobs:
       - name: 下载源码包
         run: |
           cd zwrt
-          make download -j8
-          find dl -size -1024c -exec rm -f {} \;
+          make download -j8 || true
+          find dl -size -1024c -delete 2>/dev/null || true
+          echo "[dl] $(ls dl | wc -l) 个文件"
 
       - name: 编译固件（失败就地降级续编）
         run: |
@@ -219,24 +237,33 @@ jobs:
             [ -z "$BAD" ] && break
             name=$(basename "$BAD")
             changed=0
-            for mk in $(grep -rlE 'rust/host' feeds/*/ --include=Makefile 2>/dev/null); do
-              for p in $(grep -oE 'define Package/[^/[:space:]]+' "$mk" | awk -F/ '{print $3}' | sort -u); do
-                if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
-                  sed -i "/^CONFIG_PACKAGE_${p}=y/d" .config
-                  echo "# CONFIG_PACKAGE_${p} is not set" >> .config
-                  echo "  降级：关闭 rust 依赖包 $p"
-                  changed=1
-                fi
+            if [ "$name" = "rust" ]; then
+              for mk in $(grep -rlE 'rust/host' feeds/*/ --include=Makefile 2>/dev/null); do
+                base=$(basename "$(dirname "$mk")")
+                cands=$( { echo "$base"; grep -oE 'define Package/[^/[:space:]]+' "$mk" | awk -F/ '{print $2}'; } \
+                         | sed -E 's/\$\([A-Za-z0-9_]+\)//g; s/\$\{[A-Za-z0-9_]+\}//g' | sort -u )
+                for p in $cands; do
+                  [ -z "$p" ] && continue
+                  syms=$(grep -oE "^CONFIG_PACKAGE_${p}[A-Za-z0-9_.-]*=y$" .config | sed -E 's/^CONFIG_PACKAGE_//; s/=y$//' | sort -u)
+                  for sym in $syms; do
+                    esc=$(printf '%s' "$sym" | sed 's/[][\\.*^$/]/\\&/g')
+                    sed -i "/^CONFIG_PACKAGE_${esc}=y/d" .config
+                    echo "# CONFIG_PACKAGE_${sym} is not set" >> .config
+                    echo "  降级：关闭 rust 依赖包 $sym"
+                    changed=1
+                  done
+                done
               done
-            done
+            fi
             if [ "$name" != "rust" ] && grep -q "^CONFIG_PACKAGE_${name}=y" .config; then
-              sed -i "/^CONFIG_PACKAGE_${name}=y/d" .config
+              esc=$(printf '%s' "$name" | sed 's/[][\\.*^$/]/\\&/g')
+              sed -i "/^CONFIG_PACKAGE_${esc}=y/d" .config
               echo "# CONFIG_PACKAGE_${name} is not set" >> .config
               echo "  降级：关闭失败包 $name"
               changed=1
             fi
             if [ $changed -eq 0 ]; then echo "!! 没有可降级的包，终止"; break; fi
-            make defconfig
+            make defconfig > /dev/null 2>&1 || true
           done
           if [ $rc -ne 0 ]; then echo "!! 编译失败"; exit 1; fi
           echo "FILE_DATE=$(date +'%Y.%m.%d-%H%M')" >> $GITHUB_ENV
@@ -260,7 +287,7 @@ jobs:
           if [ -n "$MF" ]; then
             echo "==== manifest 关键包 ===="
             for k in luci-app-ssr-plus luci-app-zmesh luci-app-upnp xray-core luci-app-openclash miniupnpd zmeshd shadowsocks-libev-ss-redir; do
-              grep -qi "$k" "$MF" && echo "  IN   $k" || echo "  OUT  $k"
+              if grep -qi "$k" "$MF"; then echo "  IN   $k"; else echo "  OUT  $k"; fi
             done
           fi
           echo "FIRMWARE=$PWD" >> $GITHUB_ENV
