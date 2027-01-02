@@ -1,20 +1,11 @@
 name: Build ZWRT Firmware
 
 # 手动触发：Actions -> Build ZWRT Firmware -> Run workflow（右侧分支下拉选 build）
-# 或向 build 分支推送一次 commit 自动触发
-# 注意：push 触发时使用的是被推 commit 里那份 workflow，main / build 必须保持一致
-# 插件清单在 build-config/packages.txt，补丁在 patches/，改这些不用动 workflow
+# push 到 build 分支自动触发；push 触发用的是被推 commit 里那份 workflow，main/build 必须一致
+# 插件清单在 build-config/packages.txt（! 必开 / - 必关 / 无前缀 可选）
 on:
   workflow_dispatch:
     inputs:
-      target:
-        description: 'Target board'
-        required: true
-        default: 'zte'
-      subtarget:
-        description: 'Subtarget'
-        required: true
-        default: 'zx279133'
       device:
         description: 'Device slug（不带 DEVICE_ 前缀）'
         required: true
@@ -30,8 +21,8 @@ env:
   REPO_URL: https://github.com/fxfall/ZWRT.git
   REPO_BRANCH: master
   TZ: Asia/Shanghai
-  TARGET: ${{ github.event.inputs.target || 'zte' }}
-  SUBTARGET: ${{ github.event.inputs.subtarget || 'zx279133' }}
+  TARGET: zte
+  SUBTARGET: zx279133
   DEVICE: ${{ github.event.inputs.device || 'zte_g7615tv2' }}
   HELLOWORLD_REPO: https://github.com/fw876/helloworld.git
   HELLOWORLD_PIN: 2abdc9aa9e19607774dc9789709212b70b8607c6
@@ -42,7 +33,6 @@ jobs:
     timeout-minutes: 350
     permissions:
       contents: write
-
     steps:
       - name: 检出仓库（patches / build-config）
         uses: actions/checkout@v4
@@ -65,10 +55,9 @@ jobs:
           sudo -E apt-get -yqq install build-essential bison flex gawk gettext git \
             libncurses-dev libssl-dev zlib1g-dev libelf-dev \
             python3 python3-pip python3-ply python3-docutils python3-pyelftools \
-            unzip zip rsync ccache cpio bc file \
-            device-tree-compiler subversion uglifyjs upx-ucl zstd \
-            autoconf automake libtool pkg-config patch wget curl \
-            swig intltool gperf xmlto xsltproc libglib2.0-dev
+            unzip zip rsync ccache cpio bc file device-tree-compiler subversion \
+            uglifyjs upx-ucl zstd autoconf automake libtool pkg-config patch \
+            wget curl swig intltool gperf xmlto xsltproc libglib2.0-dev
           sudo timedatectl set-timezone "$TZ"
 
       - name: 校验仓库内辅助文件
@@ -76,19 +65,19 @@ jobs:
           ls -l "$GITHUB_WORKSPACE/patches" "$GITHUB_WORKSPACE/build-config"
           test -s "$GITHUB_WORKSPACE/patches/libffi-drop-fficonfig.patch" || { echo "!! 补丁文件缺失或为空"; exit 1; }
 
-      - name: 克隆 ZWRT 最新源码
+      - name: 克隆 ZWRT 源码
         run: |
           git clone --depth 1 -b "$REPO_BRANCH" "$REPO_URL" zwrt
           cd zwrt
           echo "SRC_REV=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
 
-      - name: 更新并安装官方 feeds（4 个）
+      - name: 更新 feeds
         run: |
           cd zwrt
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: 接入 luci-app-ssr-plus（helloworld feeds + 依赖修补）
+      - name: 接入 ssr-plus
         run: |
           cd zwrt
           if ! grep -q '^src-git helloworld' feeds.conf.default; then
@@ -97,45 +86,24 @@ jobs:
           ./scripts/feeds update helloworld
           for p in luci-app-ssr-plus shadowsocksr-libev dns2tcp dns2socks chinadns-ng \
                    ipt2socks simple-obfs lua-neturl microsocks tcping resolveip; do
-            if ./scripts/feeds install -p helloworld "$p" > /tmp/feeds-$p.log 2>&1; then
-              echo "  feed OK   $p"
-            else
-              echo "  feed SKIP $p  ($(tail -1 /tmp/feeds-$p.log))"
-            fi
+            ./scripts/feeds install -p helloworld "$p" > /tmp/feeds-$p.log 2>&1 || echo "  feed SKIP $p"
           done
           M=feeds/helloworld/luci-app-ssr-plus/Makefile
           if [ ! -d package/resolveip ] && ! ls -d package/feeds/*/resolveip >/dev/null 2>&1; then
             sed -i 's/+resolveip //' "$M"
-            echo "[patch] 已从 LUCI_DEPENDS 移除 +resolveip"
           fi
 
-      - name: 打补丁（修复已知编译错误）
+      - name: libffi 补丁
         run: |
           cd zwrt
           F=feeds/packages/libs/libffi/Makefile
-          cp "$F" /tmp/libffi.before
-          if patch -p1 --forward --batch < "$GITHUB_WORKSPACE/patches/libffi-drop-fficonfig.patch"; then
-            echo "[patch] 补丁应用成功"
-          else
-            echo "[patch] 无上下文匹配，改用通用的按行剔除"
-          fi
+          patch -p1 --forward --batch < "$GITHUB_WORKSPACE/patches/libffi-drop-fficonfig.patch" || true
           if grep -q 'fficonfig\.h' "$F"; then
-            awk '
-              { b[NR]=$0 }
-              END {
-                for (i=1;i<=NR;i++) if (b[i] ~ /fficonfig\.h/) {
-                  s[i]=1
-                  if (b[i] ~ /[\\]$/) { s[i-1]=1; s[i+1]=1 }
-                }
-                for (i=1;i<=NR;i++) if (!s[i]) print b[i]
-              }' "$F" > /tmp/libffi.after
-            cp /tmp/libffi.after "$F"
+            awk '{ b[NR]=$0 } END { for (i=1;i<=NR;i++) if (b[i] ~ /fficonfig\.h/) { s[i]=1; if (b[i] ~ /[\\]$/) { s[i-1]=1; s[i+1]=1 } } for (i=1;i<=NR;i++) if (!s[i]) print b[i] }' "$F" > /tmp/x && cp /tmp/x "$F"
           fi
-          diff -u /tmp/libffi.before "$F" || true
-          if grep -q 'fficonfig\.h' "$F"; then echo "!! 仍有 fficonfig.h 引用"; exit 1; fi
-          echo "[patch] 校验通过"
+          grep -q 'fficonfig\.h' "$F" && { echo "!! 补丁未生效"; exit 1; } || echo "[patch] ok"
 
-      - name: 生成 .config（目标 + 插件清单）
+      - name: 生成 .config
         run: |
           cd zwrt
           {
@@ -150,49 +118,41 @@ jobs:
             echo "CONFIG_LUCI_LANG_zh_Hans=y"
           } > .config
           make defconfig
-          grep -E "^CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_" .config
-          if ! grep -q "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y" .config; then
-            echo "!! 机型 ${DEVICE} 不存在或解析失败"; exit 1
-          fi
+          grep -q "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y" .config || { echo "!! 机型不存在"; exit 1; }
           CONF="$GITHUB_WORKSPACE/build-config/packages.txt"
-          [ -f "$CONF" ] || { echo "!! 缺少 $CONF"; exit 1; }
-          REQUIRED=(); OPTIONAL=()
+          [ -f "$CONF" ] || { echo "!! 缺少清单"; exit 1; }
+          REQ=(); OPT=(); DIS=()
           while IFS= read -r raw || [ -n "$raw" ]; do
             line="${raw%%#*}"
             line="$(printf '%s' "$line" | tr -d ' \t\r')"
-            if [ -z "$line" ]; then continue; fi
+            [ -z "$line" ] && continue
             case "$line" in
-              !*) REQUIRED+=("CONFIG_PACKAGE_${line#!}=y") ;;
-              *)  OPTIONAL+=("CONFIG_PACKAGE_${line}=y") ;;
+              !*) REQ+=("CONFIG_PACKAGE_${line#!}=y") ;;
+              -*) DIS+=("${line#-}") ;;
+              *)  OPT+=("CONFIG_PACKAGE_${line}=y") ;;
             esac
           done < "$CONF"
-          echo "清单：必选 ${#REQUIRED[@]} 项，可选 ${#OPTIONAL[@]} 项"
-          printf '%s\n' "${REQUIRED[@]}" "${OPTIONAL[@]}" >> .config
+          printf '%s\n' "${REQ[@]}" "${OPT[@]}" >> .config
+          for d in "${DIS[@]}"; do
+            sed -i "/^CONFIG_PACKAGE_${d}=/d" .config
+            echo "# CONFIG_PACKAGE_${d} is not set" >> .config
+          done
           make defconfig
           miss=0
-          for o in "${REQUIRED[@]}"; do
-            if grep -Fxq "$o" .config; then echo "  OK   $o"; else echo "  MISS $o"; miss=1; fi
-          done
-          for o in "${OPTIONAL[@]}"; do
-            if grep -Fxq "$o" .config; then echo "  OK   $o"; else echo "  skip $o"; fi
-          done
-          [ "$miss" -eq 0 ] || { echo "!! 必选包未生效"; exit 1; }
+          for o in "${REQ[@]}"; do grep -Fxq "$o" .config && echo "  OK   $o" || { echo "  MISS $o"; miss=1; }; done
+          for d in "${DIS[@]}"; do grep -q "^CONFIG_PACKAGE_${d}=y" .config && echo "  !! 没关掉 $d" || echo "  OFF  $d"; done
+          for o in "${OPT[@]}"; do grep -Fxq "$o" .config && echo "  OK   $o" || echo "  skip $o"; done
+          [ "$miss" -eq 0 ] || exit 1
 
-      - name: 预编译 ssr-plus（失败自动降级，不拖垮整轮）
+      - name: 预编译 ssr-plus（失败自动降级）
         run: |
           cd zwrt
-          PKG=luci-app-ssr-plus
-          if grep -q "^CONFIG_PACKAGE_${PKG}=y" .config; then
-            DIR=$(find package -maxdepth 4 -type d -name "$PKG" 2>/dev/null | head -1 || true)
-            if [ -n "$DIR" ]; then
-              if make -j"$(nproc)" "${DIR}/compile" > /tmp/ssr.log 2>&1; then
-                echo "[preflight] ssr-plus 预编译通过"
-              else
-                tail -80 /tmp/ssr.log
-                sed -i "/^CONFIG_PACKAGE_luci-app-ssr-plus=y/d;/^CONFIG_PACKAGE_luci-app-ssr-plus_/d" .config
-                make defconfig
-                echo "::warning::ssr-plus 预编译失败，已从本轮移除"
-              fi
+          if grep -q '^CONFIG_PACKAGE_luci-app-ssr-plus=y' .config; then
+            DIR=$(find package -maxdepth 4 -type d -name luci-app-ssr-plus 2>/dev/null | head -1 || true)
+            if [ -n "$DIR" ] && ! make -j"$(nproc)" "${DIR}/compile" > /tmp/ssr.log 2>&1; then
+              tail -60 /tmp/ssr.log
+              sed -i '/^CONFIG_PACKAGE_luci-app-ssr-plus=y/d;/^CONFIG_PACKAGE_luci-app-ssr-plus_/d' .config
+              make defconfig
             fi
           fi
 
@@ -205,14 +165,16 @@ jobs:
       - name: 编译固件
         run: |
           cd zwrt
-          make -j$(nproc) || make -j1 || make -j1 V=s
+          if make -j$(nproc); then echo "[build] 并行成功"
+          elif make -j1; then echo "[build] 单线程重试成功"
+          else make -j1 V=s; fi
           echo "FILE_DATE=$(date +'%Y.%m.%d-%H%M')" >> $GITHUB_ENV
 
       - name: 整理产物
         id: organize
         if: success()
         run: |
-          test -n "${FILE_DATE}" || { echo "!! FILE_DATE 为空"; exit 1; }
+          test -n "${FILE_DATE}" || exit 1
           cd "zwrt/bin/targets/${TARGET}/${SUBTARGET}"
           rm -rf packages
           for f in *"${DEVICE}"*; do
@@ -221,14 +183,8 @@ jobs:
             mv "$f" "${FILE_DATE}-ZWRT-${DEVICE}${suffix}"
           done
           count=$(ls ./*"${DEVICE}"* 2>/dev/null | wc -l)
-          echo "产物数量: $count"
           [ "$count" -gt 0 ] || exit 1
-          MF=$(ls ./*manifest* 2>/dev/null | head -1)
-          if [ -n "$MF" ]; then
-            for k in luci-app-ssr-plus luci-app-zmesh luci-app-upnp xray-core luci-app-openclash miniupnpd zmeshd; do
-              if grep -qi "$k" "$MF"; then echo "  IN   $k"; else echo "  OUT  $k"; fi
-            done
-          fi
+          echo "产物: $count 个"
           echo "FIRMWARE=$PWD" >> $GITHUB_ENV
           echo "status=success" >> $GITHUB_OUTPUT
 
@@ -240,7 +196,7 @@ jobs:
           path: ${{ env.FIRMWARE }}
           retention-days: 30
 
-      - name: 发布到 Release
+      - name: 发布 Release
         if: steps.organize.outputs.status == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -249,15 +205,12 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           {
             echo "- 源码：${REPO_URL} (${REPO_BRANCH} @ ${SRC_REV})"
-            echo "- 机型：${DEVICE}"
+            echo "- 机型：${DEVICE} / ${TARGET}/${SUBTARGET}"
             echo "- 编译时间：${FILE_DATE}"
-            echo "- ssr-plus 取自 fw876/helloworld，插件清单见 build-config/packages.txt"
+            echo "- ssr-plus 取自 fw876/helloworld，清单见 build-config/packages.txt"
             echo ""
             echo '```'
             cat "$GITHUB_WORKSPACE/build-config/packages.txt"
             echo '```'
           } > release.txt
-          gh release create "${FILE_DATE}-ZWRT-${DEVICE}" \
-            --title "${FILE_DATE} ZWRT ${DEVICE}" \
-            --notes-file release.txt \
-            "${FIRMWARE}"/*"${DEVICE}"*
+          gh release create "${FILE_DATE}-ZWRT-${DEVICE}" --title "${FILE_DATE} ZWRT ${DEVICE}" --notes-file release.txt "${FIRMWARE}"/*"${DEVICE}"*
