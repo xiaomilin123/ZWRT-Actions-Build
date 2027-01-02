@@ -1,7 +1,7 @@
 name: Publish artifact as Release
 
-# 把某次编译已经上传的 artifact 直接发成 Release，不用重新编译。
-# 触发方式：修改 .publish-trigger 文件（KEY=VALUE 格式）并向 main 推送。
+# 把某次编译已经上传的 artifact 直接发成 Release，不用重新编译（编译要 2 小时，发布只要 1 分钟）。
+# 触发方式：修改 .publish-trigger（RUN_ID / ARTIFACT / TAG 三个变量）并向 main 推送。
 on:
   workflow_dispatch:
   push:
@@ -21,9 +21,12 @@ jobs:
 
       - name: 读取参数
         run: |
-          cat .publish-trigger >> $GITHUB_ENV
-          echo "run=$RUN_ID artifact=$ARTIFACT tag=$TAG"
+          . ./.publish-trigger
+          echo "RUN_ID=$RUN_ID" >> $GITHUB_ENV
+          echo "ARTIFACT=$ARTIFACT" >> $GITHUB_ENV
+          echo "TAG=$TAG" >> $GITHUB_ENV
           test -n "$RUN_ID" && test -n "$ARTIFACT" && test -n "$TAG"
+          echo "run=$RUN_ID artifact=$ARTIFACT tag=$TAG"
 
       - name: 下载 artifact
         env:
@@ -44,8 +47,8 @@ jobs:
             echo "- 机型：zte_g7615tv2（ZTE ZXHN G7615TV2，电信 XE 版 vid=162，ZX279133）"
             echo "- 编译环境：GitHub Actions / ubuntu-22.04"
             echo ""
-            echo '*-initramfs.itb：内存引导验证用，不写 flash，先用 tftp 加载确认能起来、串口能进系统。'
-            echo '*-squashfs-sysupgrade.bin：持久化刷写包。'
+            echo '`*-initramfs.itb`：内存引导验证用，不写 flash，先用 tftp 加载确认能起来、串口能进系统。'
+            echo '`*-squashfs-sysupgrade.bin`：持久化刷写包。'
             echo ""
             echo "**刷写前注意**"
             echo ""
